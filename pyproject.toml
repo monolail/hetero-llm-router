@@ -1,0 +1,25 @@
+[project]
+name = "llm-router"
+version = "0.1.5"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "monolail", email = "qwe4229093@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.165.0",
+    "httpx>=0.28.1",
+    "prometheus-client>=0.26.0",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
+    "redis>=8.2.0",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[project.scripts]
+llm-router = "llm_router:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

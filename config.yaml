@@ -1,0 +1,52 @@
+router:
+  host: "0.0.0.0"
+  port: 8000
+  redis_url: "redis://127.0.0.1:6379/0"
+  cache_ttl_seconds: 3600
+  openai_base_url: "https://api.openai.com/v1"
+  embedding_model: "text-embedding-3-small"
+
+# RouteLLM (arXiv:2406.18665) + Latency & Token Co-Optimization 하이퍼파라미터
+routellm_params:
+  gamma: 15.0
+  top_k_neighbors: 4
+  lambda_latency: 0.020
+  lambda_cost: 0.060
+  safety_buffer_ratio: 1.25
+  min_tokens: 64
+  max_tokens: 2048
+
+# 3단 다중 모델 구성: 라즈베리파이 로컬 모델 1개 + 서비스 종료 없는 최신 OpenAI GPT-6 모델 2개
+models:
+  - name: "RPi5-Local-Light"
+    provider: "ollama"
+    base_url: "http://127.0.0.1:11434"
+    model: "qwen2.5:0.5b"
+    fallback_models: ["qwen2.5:0.5b"]
+    params_b: 0.5
+    cost_per_1m_tokens: 0.00
+    initial_tps: 14.0
+    tier_min_p_win: 0.00
+    tier_max_p_win: 0.30
+
+  - name: "OpenAI-Medium-Luna"
+    provider: "openai"
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-6-luna"
+    fallback_models: ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini", "gpt-4.1-mini"]
+    params_b: 12.0
+    cost_per_1m_tokens: 0.25
+    initial_tps: 75.0
+    tier_min_p_win: 0.30
+    tier_max_p_win: 0.65
+
+  - name: "OpenAI-Strong-Sol"
+    provider: "openai"
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-6.2-sol"
+    fallback_models: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.4", "gpt-4.1"]
+    params_b: 250.0
+    cost_per_1m_tokens: 4.50
+    initial_tps: 42.0
+    tier_min_p_win: 0.65
+    tier_max_p_win: 1.00

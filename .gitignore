@@ -1,0 +1,13 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+printf ".venv/\n__pycache__/\n.env\n*.pyc\n" > ~/Rust_Study/myproject/.gitignore
+.env
