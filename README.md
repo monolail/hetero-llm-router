@@ -6,7 +6,7 @@ RouteLLM(arXiv:2406.18665) 기반 선호도 점수 산출 공식에 실시간 �
 
 ## Monitoring Dashboard
 
-![Grafana Dashboard](results/grafana_dashboard.jpg)
+![Grafana Dashboard](results/grafana_dashboard.png)
 
 ## Architecture
 
