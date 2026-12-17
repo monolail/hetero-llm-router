@@ -8,8 +8,10 @@ router:
 
 # RouteLLM (arXiv:2406.18665) + Latency & Token Co-Optimization 하이퍼파라미터
 routellm_params:
-  scoring_mode: "ridge"      # "ridge" (전체 D_pref 학습형 Ridge 분류기) | "sw_ranking" (기존 Top-K 이웃)
-  ridge_lambda: 0.45         # L2 정규화 계수 (0.3~0.6 권장: 과적합 방지 및 전 구간 티어 분포 유지)
+  scoring_mode: "kernel_ridge"  # "kernel_ridge" (비선형 RBF 커널) | "ridge" (선형) | "sw_ranking" (기존 Top-K)
+  rbf_gamma: 0.50               # RBF 커널 감마 (0.4~0.6 권장: 비선형 경계 + 다국어 일관성)
+  kernel_lambda: 0.25           # RBF Kernel Ridge L2 정규화 계수
+  ridge_lambda: 0.45            # 선형 Ridge L2 정규화 계수 (scoring_mode: "ridge" 사용 시)
   gamma: 15.0
   top_k_neighbors: 4
   lambda_latency: 0.020

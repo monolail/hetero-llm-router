@@ -235,24 +235,37 @@ def _cholesky_solve_multi(mat: List[List[float]], rhs_list: List[List[float]]) -
 class RouteLLMRidgeModel:
     """
     전체 선호도 데이터셋(D_pref)의 256차원 임베딩 공간에서 난이도 승률 P(win_strong | q)와
-    목표 토큰 수 log1p(ideal_tokens)를 동시에 학습하는 Closed-Form L2 Ridge 회귀 분류기.
-    - numpy가 설치되어 있으면 BLAS 가속, 없으면 순수 파이썬 Cholesky 분해로 외부 의존성 없이 동작
-    - 서버 기동 시 & 실시간 사용자 피드백(/v1/feedback) 수신 시 즉시 재학습 (1회 수십 ms)
+    목표 토큰 수 log1p(ideal_tokens)를 동시에 학습하는 Closed-Form 분류기.
+    - mode="kernel_ridge": 비선형 RBF 커널 K(x, y) = exp(-gamma * ||x - y||^2) + 정확 비정규화 편향(Schur Complement)
+    - mode="ridge":        선형 L2 Ridge 회귀 (Primal/Dual 자동 선택)
+    - numpy가 설치되어 있으면 BLAS 가속(~30ms), 없으면 순수 파이썬 Cholesky 분해로 폴백
     """
 
     def __init__(self):
         self.is_fitted: bool = False
+        self.active_mode: str = "unfitted"  # "kernel_ridge" | "ridge"
         self.w_score: List[float] = []
         self.b_score: float = 0.5
         self.w_tokens: List[float] = []
         self.b_tokens: float = math.log1p(256.0)
-        self.ridge_lambda: float = 0.45
+        # RBF Kernel Ridge 전용 듀얼 계수 (N차원)
+        self.alpha_score = None
+        self.alpha_tokens = None
+        self.rbf_gamma: float = 0.50
+        self.ridge_lambda: float = 0.25
         self.train_samples: int = 0
         self.fit_time_ms: float = 0.0
         self.solver_backend: str = "unfitted"
-        self._norm_matrix = None  # numpy (N, D) cache for ultra-fast nearest-neighbor lookup
+        self._norm_matrix = None  # (N, D) 정규화 임베딩 캐시
 
-    def fit(self, d_pref: List[dict], ridge_lambda: float = 0.45) -> bool:
+    def fit(
+        self,
+        d_pref: List[dict],
+        mode: str = "kernel_ridge",
+        ridge_lambda: float = 0.45,
+        kernel_lambda: float = 0.25,
+        rbf_gamma: float = 0.50,
+    ) -> bool:
         t0 = time.perf_counter()
         valid = [r for r in d_pref if isinstance(r.get("vec"), list) and len(r["vec"]) > 0]
         n = len(valid)
@@ -262,95 +275,168 @@ class RouteLLMRidgeModel:
             return False
 
         d = len(valid[0]["vec"])
-        lam = max(float(ridge_lambda), 1e-4)
-        self.ridge_lambda = lam
+        req_mode = str(mode or "kernel_ridge").strip().lower()
+        if req_mode not in ("kernel_ridge", "ridge"):
+            req_mode = "ridge"
+
+        # numpy 없이 N > 400인 상태에서 RBF Kernel(N x N)을 순수 파이썬 Cholesky로 풀면 기동이 느려지므로 선형 Ridge로 안전 폴백
+        if req_mode == "kernel_ridge" and np is None and n > 400:
+            print(
+                f"[WARN] N={n}개 비선형 RBF Kernel Ridge는 numpy가 필요합니다 ('uv add numpy'). "
+                f"현재는 선형 Ridge로 자동 폴백합니다."
+            )
+            req_mode = "ridge"
 
         y_score = [float(r["label_win_s"]) for r in valid]
         y_tok = [math.log1p(max(float(r.get("ideal_tokens", 256)), 1.0)) for r in valid]
 
-        if np is not None:
-            X = np.asarray([r["vec"] for r in valid], dtype=np.float64)
-            norms = np.linalg.norm(X, axis=1, keepdims=True)
-            norms = np.where(norms > 1e-12, norms, 1.0)
-            X = X / norms
-            self._norm_matrix = X
+        if req_mode == "kernel_ridge":
+            lam = max(float(kernel_lambda), 1e-4)
+            gam = max(float(rbf_gamma), 1e-4)
+            self.ridge_lambda = lam
+            self.rbf_gamma = gam
 
-            mu_x = X.mean(axis=0)
-            Xc = X - mu_x
-            ys = np.asarray(y_score, dtype=np.float64)
-            yt = np.asarray(y_tok, dtype=np.float64)
-            mu_ys = float(ys.mean())
-            mu_yt = float(yt.mean())
-            Y_c = np.column_stack([ys - mu_ys, yt - mu_yt])
+            if np is not None:
+                X = np.asarray([r["vec"] for r in valid], dtype=np.float64)
+                norms = np.linalg.norm(X, axis=1, keepdims=True)
+                norms = np.where(norms > 1e-12, norms, 1.0)
+                X = X / norms
+                self._norm_matrix = X
 
-            if d <= n:
-                # Primal closed-form: (Xc^T Xc + lam I) W = Xc^T Yc
-                A = Xc.T @ Xc + lam * np.eye(d, dtype=np.float64)
-                W = np.linalg.solve(A, Xc.T @ Y_c)
+                # 단위 벡터 유클리드 거리 제곱: ||xi - xj||^2 = 2 - 2(xi . xj)
+                d2 = np.maximum(0.0, 2.0 - 2.0 * (X @ X.T))
+                A = np.exp(-gam * d2) + lam * np.eye(n, dtype=np.float64)
+
+                # Schur Complement로 비정규화 편향(b) 포함 정확 해 산출:
+                # (K + lam I) alpha + b * 1 = y,  1^T alpha = 0
+                ones = np.ones(n, dtype=np.float64)
+                Y_rhs = np.column_stack([
+                    np.asarray(y_score, dtype=np.float64),
+                    np.asarray(y_tok, dtype=np.float64),
+                    ones,
+                ])
+                U = np.linalg.solve(A, Y_rhs)
+                u_s, u_t, u_1 = U[:, 0], U[:, 1], U[:, 2]
+                denom = float(np.sum(u_1)) or 1.0
+                b_s = float(np.sum(u_s)) / denom
+                b_t = float(np.sum(u_t)) / denom
+                self.alpha_score = u_s - b_s * u_1
+                self.alpha_tokens = u_t - b_t * u_1
+                self.b_score = b_s
+                self.b_tokens = b_t
+                self.solver_backend = "numpy_rbf_kernel"
             else:
-                # Dual closed-form: (Xc Xc^T + lam I) Alpha = Yc, W = Xc^T Alpha
-                K = Xc @ Xc.T + lam * np.eye(n, dtype=np.float64)
-                Alpha = np.linalg.solve(K, Y_c)
-                W = Xc.T @ Alpha
-
-            w_s = W[:, 0]
-            w_t = W[:, 1]
-            self.w_score = w_s.tolist()
-            self.b_score = float(mu_ys - float(np.dot(mu_x, w_s)))
-            self.w_tokens = w_t.tolist()
-            self.b_tokens = float(mu_yt - float(np.dot(mu_x, w_t)))
-            self.solver_backend = "numpy_closed_form"
-        else:
-            X = [_l2_normalize(r["vec"]) for r in valid]
-            self._norm_matrix = X
-
-            mu_x = [sum(X[i][j] for i in range(n)) / n for j in range(d)]
-            Xc = [[X[i][j] - mu_x[j] for j in range(d)] for i in range(n)]
-            mu_ys = sum(y_score) / n
-            mu_yt = sum(y_tok) / n
-            ys_c = [v - mu_ys for v in y_score]
-            yt_c = [v - mu_yt for v in y_tok]
-
-            if d <= n:
-                # Primal (D x D)
-                A = [[0.0] * d for _ in range(d)]
-                rhs_s = [0.0] * d
-                rhs_t = [0.0] * d
+                X = [_l2_normalize(r["vec"]) for r in valid]
+                self._norm_matrix = X
+                A = [[0.0] * n for _ in range(n)]
                 for i in range(n):
-                    xi = Xc[i]
-                    ysi = ys_c[i]
-                    yti = yt_c[i]
-                    for j in range(d):
-                        xij = xi[j]
-                        rhs_s[j] += xij * ysi
-                        rhs_t[j] += xij * yti
-                        row_j = A[j]
-                        for k in range(j, d):
-                            row_j[k] += xij * xi[k]
-                for j in range(d):
-                    A[j][j] += lam
-                    for k in range(j + 1, d):
-                        A[k][j] = A[j][k]
-                w_s, w_t = _cholesky_solve_multi(A, [rhs_s, rhs_t])
-            else:
-                # Dual (N x N)
-                K = [[0.0] * n for _ in range(n)]
-                for i in range(n):
-                    xi = Xc[i]
+                    xi = X[i]
                     for j in range(i, n):
-                        val = sum(a * b for a, b in zip(xi, Xc[j]))
-                        K[i][j] = val
-                        K[j][i] = val
-                    K[i][i] += lam
-                alpha_s, alpha_t = _cholesky_solve_multi(K, [ys_c, yt_c])
-                w_s = [sum(Xc[i][j] * alpha_s[i] for i in range(n)) for j in range(d)]
-                w_t = [sum(Xc[i][j] * alpha_t[i] for i in range(n)) for j in range(d)]
+                        dot = sum(a * b for a, b in zip(xi, X[j]))
+                        d2 = max(0.0, 2.0 - 2.0 * dot)
+                        val = math.exp(-gam * d2)
+                        A[i][j] = val
+                        A[j][i] = val
+                    A[i][i] += lam
+                ones = [1.0] * n
+                u_s, u_t, u_1 = _cholesky_solve_multi(A, [y_score, y_tok, ones])
+                denom = sum(u_1) or 1.0
+                b_s = sum(u_s) / denom
+                b_t = sum(u_t) / denom
+                self.alpha_score = [u_s[i] - b_s * u_1[i] for i in range(n)]
+                self.alpha_tokens = [u_t[i] - b_t * u_1[i] for i in range(n)]
+                self.b_score = b_s
+                self.b_tokens = b_t
+                self.solver_backend = "pure_python_rbf_kernel"
 
-            self.w_score = w_s
-            self.b_score = mu_ys - sum(mu_x[j] * w_s[j] for j in range(d))
-            self.w_tokens = w_t
-            self.b_tokens = mu_yt - sum(mu_x[j] * w_t[j] for j in range(d))
-            self.solver_backend = "pure_python_cholesky"
+            self.active_mode = "kernel_ridge"
+        else:
+            lam = max(float(ridge_lambda), 1e-4)
+            self.ridge_lambda = lam
+            self.alpha_score = None
+            self.alpha_tokens = None
+
+            if np is not None:
+                X = np.asarray([r["vec"] for r in valid], dtype=np.float64)
+                norms = np.linalg.norm(X, axis=1, keepdims=True)
+                norms = np.where(norms > 1e-12, norms, 1.0)
+                X = X / norms
+                self._norm_matrix = X
+
+                mu_x = X.mean(axis=0)
+                Xc = X - mu_x
+                ys = np.asarray(y_score, dtype=np.float64)
+                yt = np.asarray(y_tok, dtype=np.float64)
+                mu_ys = float(ys.mean())
+                mu_yt = float(yt.mean())
+                Y_c = np.column_stack([ys - mu_ys, yt - mu_yt])
+
+                if d <= n:
+                    A = Xc.T @ Xc + lam * np.eye(d, dtype=np.float64)
+                    W = np.linalg.solve(A, Xc.T @ Y_c)
+                else:
+                    K = Xc @ Xc.T + lam * np.eye(n, dtype=np.float64)
+                    Alpha = np.linalg.solve(K, Y_c)
+                    W = Xc.T @ Alpha
+
+                w_s = W[:, 0]
+                w_t = W[:, 1]
+                self.w_score = w_s.tolist()
+                self.b_score = float(mu_ys - float(np.dot(mu_x, w_s)))
+                self.w_tokens = w_t.tolist()
+                self.b_tokens = float(mu_yt - float(np.dot(mu_x, w_t)))
+                self.solver_backend = "numpy_linear_ridge"
+            else:
+                X = [_l2_normalize(r["vec"]) for r in valid]
+                self._norm_matrix = X
+
+                mu_x = [sum(X[i][j] for i in range(n)) / n for j in range(d)]
+                Xc = [[X[i][j] - mu_x[j] for j in range(d)] for i in range(n)]
+                mu_ys = sum(y_score) / n
+                mu_yt = sum(y_tok) / n
+                ys_c = [v - mu_ys for v in y_score]
+                yt_c = [v - mu_yt for v in y_tok]
+
+                if d <= n:
+                    A = [[0.0] * d for _ in range(d)]
+                    rhs_s = [0.0] * d
+                    rhs_t = [0.0] * d
+                    for i in range(n):
+                        xi = Xc[i]
+                        ysi = ys_c[i]
+                        yti = yt_c[i]
+                        for j in range(d):
+                            xij = xi[j]
+                            rhs_s[j] += xij * ysi
+                            rhs_t[j] += xij * yti
+                            row_j = A[j]
+                            for k in range(j, d):
+                                row_j[k] += xij * xi[k]
+                    for j in range(d):
+                        A[j][j] += lam
+                        for k in range(j + 1, d):
+                            A[k][j] = A[j][k]
+                    w_s, w_t = _cholesky_solve_multi(A, [rhs_s, rhs_t])
+                else:
+                    K = [[0.0] * n for _ in range(n)]
+                    for i in range(n):
+                        xi = Xc[i]
+                        for j in range(i, n):
+                            val = sum(a * b for a, b in zip(xi, Xc[j]))
+                            K[i][j] = val
+                            K[j][i] = val
+                        K[i][i] += lam
+                    alpha_s, alpha_t = _cholesky_solve_multi(K, [ys_c, yt_c])
+                    w_s = [sum(Xc[i][j] * alpha_s[i] for i in range(n)) for j in range(d)]
+                    w_t = [sum(Xc[i][j] * alpha_t[i] for i in range(n)) for j in range(d)]
+
+                self.w_score = w_s
+                self.b_score = mu_ys - sum(mu_x[j] * w_s[j] for j in range(d))
+                self.w_tokens = w_t
+                self.b_tokens = mu_yt - sum(mu_x[j] * w_t[j] for j in range(d))
+                self.solver_backend = "pure_python_linear_ridge"
+
+            self.active_mode = "ridge"
 
         self.train_samples = n
         self.fit_time_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -361,43 +447,57 @@ class RouteLLMRidgeModel:
         start_t = time.perf_counter()
         q_norm = _l2_normalize(q_vec)
 
-        ridge_p = sum(w * x for w, x in zip(self.w_score, q_norm)) + self.b_score
-        ridge_log_tok = sum(w * x for w, x in zip(self.w_tokens, q_norm)) + self.b_tokens
-        ridge_tokens = max(1.0, math.expm1(max(0.0, min(ridge_log_tok, 10.0))))
-
-        # 최근접 D_pref 레퍼런스 조회 (UI 투명성 + 고유사도 실시간 피드백 블렌딩용)
+        # 유사도 벡터 1회 계산으로 RBF 커널 추론 + 최근접 D_pref 조회를 동시에 처리
         best_sim = -1.0
         nearest_sample = None
-        if d_pref:
-            if np is not None and self._norm_matrix is not None and len(self._norm_matrix) == len(d_pref):
-                sims = self._norm_matrix @ np.asarray(q_norm, dtype=np.float64)
-                best_idx = int(np.argmax(sims))
-                best_sim = float(sims[best_idx])
+        sims_vec = None
+
+        if d_pref and self._norm_matrix is not None and len(self._norm_matrix) == len(d_pref):
+            if np is not None:
+                sims_vec = self._norm_matrix @ np.asarray(q_norm, dtype=np.float64)
+                best_idx = int(np.argmax(sims_vec))
+                best_sim = float(sims_vec[best_idx])
                 nearest_sample = d_pref[best_idx]
-            elif self._norm_matrix is not None and len(self._norm_matrix) == len(d_pref):
-                for idx, vec_norm in enumerate(self._norm_matrix):
-                    sim = sum(a * b for a, b in zip(q_norm, vec_norm))
-                    if sim > best_sim:
-                        best_sim = sim
-                        nearest_sample = d_pref[idx]
             else:
-                for sample in d_pref:
-                    sim = cosine_similarity(q_norm, sample["vec"])
-                    if sim > best_sim or nearest_sample is None:
-                        best_sim = sim
-                        nearest_sample = sample
+                sims_vec = [sum(a * b for a, b in zip(q_norm, vec_norm)) for vec_norm in self._norm_matrix]
+                best_idx = max(range(len(sims_vec)), key=lambda i: sims_vec[i])
+                best_sim = float(sims_vec[best_idx])
+                nearest_sample = d_pref[best_idx]
+        elif d_pref:
+            for sample in d_pref:
+                sim = cosine_similarity(q_norm, sample["vec"])
+                if sim > best_sim or nearest_sample is None:
+                    best_sim = sim
+                    nearest_sample = sample
         if best_sim < 0.0 and nearest_sample is None:
             best_sim = 0.0
 
+        if self.active_mode == "kernel_ridge" and self.alpha_score is not None and sims_vec is not None:
+            if np is not None:
+                k_q = np.exp(-self.rbf_gamma * np.maximum(0.0, 2.0 - 2.0 * sims_vec))
+                model_p = float(np.dot(k_q, self.alpha_score)) + self.b_score
+                model_log_tok = float(np.dot(k_q, self.alpha_tokens)) + self.b_tokens
+            else:
+                k_q = [math.exp(-self.rbf_gamma * max(0.0, 2.0 - 2.0 * s)) for s in sims_vec]
+                model_p = sum(k * a for k, a in zip(k_q, self.alpha_score)) + self.b_score
+                model_log_tok = sum(k * a for k, a in zip(k_q, self.alpha_tokens)) + self.b_tokens
+            base_method = "rbf_kernel_ridge"
+        else:
+            model_p = sum(w * x for w, x in zip(self.w_score, q_norm)) + self.b_score
+            model_log_tok = sum(w * x for w, x in zip(self.w_tokens, q_norm)) + self.b_tokens
+            base_method = "linear_ridge"
+
+        model_tokens = max(1.0, math.expm1(max(0.0, min(model_log_tok, 10.0))))
+
         # 직전 피드백(/v1/feedback) 등으로 거의 동일한 질문(sim >= 0.90)이 존재하면 즉시 우선 반영
-        scoring_method = "ridge_closed_form"
-        p_win_strong = ridge_p
-        pred_tokens_float = ridge_tokens
+        scoring_method = base_method
+        p_win_strong = model_p
+        pred_tokens_float = model_tokens
         if best_sim >= 0.90 and nearest_sample is not None:
             blend_w = min(0.75, 0.55 + (best_sim - 0.90) * 2.0)
-            p_win_strong = blend_w * float(nearest_sample["label_win_s"]) + (1.0 - blend_w) * ridge_p
-            pred_tokens_float = blend_w * float(nearest_sample["ideal_tokens"]) + (1.0 - blend_w) * ridge_tokens
-            scoring_method = "ridge+feedback_blend"
+            p_win_strong = blend_w * float(nearest_sample["label_win_s"]) + (1.0 - blend_w) * model_p
+            pred_tokens_float = blend_w * float(nearest_sample["ideal_tokens"]) + (1.0 - blend_w) * model_tokens
+            scoring_method = f"{base_method}+feedback_blend"
 
         p_win_strong = max(0.001, min(0.999, p_win_strong))
         bt_logit_diff = math.log(p_win_strong / (1.0 - p_win_strong))
@@ -421,10 +521,25 @@ D_PREF_CACHE: List[dict] = []
 RIDGE_MODEL = RouteLLMRidgeModel()
 
 
+def _fit_ridge_from_config(d_pref: List[dict]) -> bool:
+    params = CONFIG.get("routellm_params", {})
+    mode = str(params.get("scoring_mode", "kernel_ridge")).strip().lower()
+    ridge_lam = float(params.get("ridge_lambda", 0.45))
+    kernel_lam = float(params.get("kernel_lambda", 0.25))
+    rbf_gam = float(params.get("rbf_gamma", 0.50))
+    return RIDGE_MODEL.fit(
+        d_pref,
+        mode=mode,
+        ridge_lambda=ridge_lam,
+        kernel_lambda=kernel_lam,
+        rbf_gamma=rbf_gam,
+    )
+
+
 async def load_preference_dataset(force_reload: bool = False) -> List[dict]:
     """
     build_dataset.py로 생성된 증강 데이터셋(d_pref_train.json)을 우선 로드해 메모리에 캐싱하고,
-    Closed-Form Ridge 분류기를 자동 학습합니다.
+    설정된 분류기(RBF Kernel Ridge 또는 Linear Ridge)를 자동 학습합니다.
     """
     global D_PREF_CACHE
     if D_PREF_CACHE and not force_reload and RIDGE_MODEL.is_fitted:
@@ -432,7 +547,6 @@ async def load_preference_dataset(force_reload: bool = False) -> List[dict]:
 
     raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
 
-    # d_pref_train.json 파일이 존재하는데 Redis에 아직 옛날 소량 시드만 들어있다면 자동 교체 로드
     if os.path.exists("data/d_pref_train.json"):
         with open("data/d_pref_train.json", "r", encoding="utf-8") as f:
             file_records = json.load(f)
@@ -457,11 +571,11 @@ async def load_preference_dataset(force_reload: bool = False) -> List[dict]:
         raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
 
     D_PREF_CACHE = [json.loads(r) for r in raw_list]
-    ridge_lam = float(CONFIG.get("routellm_params", {}).get("ridge_lambda", 0.45))
-    if RIDGE_MODEL.fit(D_PREF_CACHE, ridge_lambda=ridge_lam):
+    if _fit_ridge_from_config(D_PREF_CACHE):
+        extra = f", γ={RIDGE_MODEL.rbf_gamma}" if RIDGE_MODEL.active_mode == "kernel_ridge" else ""
         print(
-            f"=== [Ridge 분류기 학습 완료] 샘플 {RIDGE_MODEL.train_samples}개, "
-            f"λ={RIDGE_MODEL.ridge_lambda}, 소요 {RIDGE_MODEL.fit_time_ms}ms ({RIDGE_MODEL.solver_backend}) ==="
+            f"=== [분류기 학습 완료: {RIDGE_MODEL.active_mode}] 샘플 {RIDGE_MODEL.train_samples}개, "
+            f"λ={RIDGE_MODEL.ridge_lambda}{extra}, 소요 {RIDGE_MODEL.fit_time_ms}ms ({RIDGE_MODEL.solver_backend}) ==="
         )
     return D_PREF_CACHE
 
@@ -515,10 +629,10 @@ def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]
 
 
 def predict_query_difficulty_and_tokens(q_vec: List[float], d_pref: List[dict]) -> dict:
-    """config.yaml의 scoring_mode에 따라 학습형 Ridge 분류기 또는 기존 SW Ranking을 선택 실행"""
+    """config.yaml의 scoring_mode에 따라 비선형 RBF Kernel Ridge, 선형 Ridge, 또는 기존 SW Ranking을 실행"""
     params = CONFIG["routellm_params"]
-    mode = str(params.get("scoring_mode", "ridge")).strip().lower()
-    if mode == "ridge" and RIDGE_MODEL.is_fitted:
+    mode = str(params.get("scoring_mode", "kernel_ridge")).strip().lower()
+    if mode in ("kernel_ridge", "ridge") and RIDGE_MODEL.is_fitted:
         return RIDGE_MODEL.predict(q_vec, d_pref, params)
     return routellm_sw_ranking_and_token_predict(q_vec, d_pref)
 
@@ -851,6 +965,9 @@ async def get_auto_tiers():
 
 @app.post("/v1/models/refresh")
 async def refresh_tiers():
+    global CONFIG
+    with open("config.yaml", "r", encoding="utf-8") as f:
+        CONFIG = yaml.safe_load(f)
     await redis_client.delete("routellm:d_pref_v2")
     await discover_and_build_tiers()
     await load_preference_dataset(force_reload=True)
@@ -858,10 +975,12 @@ async def refresh_tiers():
         "status": "refreshed",
         "total_tiers": len(AUTO_TIERS),
         "tiers": AUTO_TIERS,
-        "ridge_model": {
+        "classifier": {
             "fitted": RIDGE_MODEL.is_fitted,
+            "mode": RIDGE_MODEL.active_mode,
             "train_samples": RIDGE_MODEL.train_samples,
             "lambda": RIDGE_MODEL.ridge_lambda,
+            "rbf_gamma": RIDGE_MODEL.rbf_gamma if RIDGE_MODEL.active_mode == "kernel_ridge" else None,
             "fit_time_ms": RIDGE_MODEL.fit_time_ms,
             "backend": RIDGE_MODEL.solver_backend,
         },
@@ -940,9 +1059,8 @@ async def submit_feedback(fb: FeedbackRequest):
         await redis_client.rpush("routellm:d_pref_v2", json.dumps(new_record, ensure_ascii=False))
         d_pref.append(new_record)
 
-    # 실시간 피드백 반영 즉시 Ridge 분류기 재학습 (수십 ms)
-    ridge_lam = float(params.get("ridge_lambda", 0.45))
-    RIDGE_MODEL.fit(d_pref, ridge_lambda=ridge_lam)
+    # 실시간 피드백 반영 즉시 분류기(RBF Kernel Ridge / Linear Ridge) 재학습
+    _fit_ridge_from_config(d_pref)
 
     return {
         "status": "d_pref_updated",
@@ -1248,4 +1366,3 @@ async def feedback_banner_demo_ui():
 </body>
 </html>
 """
-

@@ -1,25 +1,31 @@
+import argparse
 import asyncio
 import json
 import os
 import random
 import re
+import shutil
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Set
 
 import httpx
 import yaml
 
 # =====================================================================
-# 설정값 (필요 시 SAMPLES_PER_TIER 숫자만 변경하여 데이터 규모 조절 가능)
+# 기본 설정값 (CLI 인자 또는 아래 상수로 규모 조절 가능)
 # =====================================================================
-SAMPLES_PER_TIER = 20          # 티어당 원본 질문 수 (20 x 3티어 = 원본 60개 -> 3배 증강 시 총 180개)
+SAMPLES_PER_TIER = 140         # 기본 전체 추출 수 (80:20 분할 시 Train ~1,008건)
 TRAIN_RATIO = 0.8              # 80% 라우터 내부 기준 데이터(Train) : 20% 실전 테스트셋(Test)
 EMBED_DIM = 256                # main.py와 동일한 임베딩 차원 수
 MIN_PROMPT_CHARS = 15
 MAX_PROMPT_CHARS = 450
-CONCURRENCY_LIMIT = 5          # 동시 증강 API 호출 수 제한
+CONCURRENCY_LIMIT = 8          # 동시 증강 API 호출 수 제한
+MAX_HF_PAGES = 100             # HuggingFace 페이지 스캔 상한 (100행 x 100페이지 = 최대 10,000행)
 HF_DATASET_URL = "https://datasets-server.huggingface.co/rows"
 HF_DATASET_NAME = "routellm/gpt4_dataset"
+
+TRAIN_PATH = "data/d_pref_train.json"
+TEST_PATH = "data/d_pref_test.json"
 
 random.seed(42)
 
@@ -60,22 +66,27 @@ def estimate_ideal_tokens(gpt4_response: str) -> int:
     cleaned = (gpt4_response or "").strip()
     if not cleaned:
         return 256
-    # 영문/코드 혼합 기준 약 3.8자당 1토큰으로 추정 후 [64, 1200] 범위로 클램핑
     est = int(round(len(cleaned) / 3.8))
     return max(64, min(est, 1200))
 
 
-async def fetch_stratified_samples(client: httpx.AsyncClient, per_tier: int) -> Dict[str, List[dict]]:
+async def fetch_stratified_samples(
+    client: httpx.AsyncClient,
+    per_tier: int,
+    excluded_prompts: Set[str],
+) -> Dict[str, List[dict]]:
     """HuggingFace API에서 routellm/gpt4_dataset을 페이지 단위로 읽어 티어별 균등 추출"""
     buckets: Dict[str, List[dict]] = {"tier_1": [], "tier_2": [], "tier_3": []}
-    seen_prompts = set()
+    seen_prompts = set(excluded_prompts)
     offset = 0
     page_size = 100
-    max_pages = 25
 
-    print(f"[1/4] HuggingFace({HF_DATASET_NAME})에서 티어별 {per_tier}개씩 층화 추출 시작...")
+    print(
+        f"[1/4] HuggingFace({HF_DATASET_NAME})에서 티어별 {per_tier}개씩 층화 추출 시작 "
+        f"(테스트셋 중복 차단: {len(excluded_prompts)}개 제외)..."
+    )
 
-    for page in range(max_pages):
+    for _ in range(MAX_HF_PAGES):
         if all(len(v) >= per_tier for v in buckets.values()):
             break
 
@@ -86,7 +97,7 @@ async def fetch_stratified_samples(client: httpx.AsyncClient, per_tier: int) -> 
             "offset": offset,
             "length": page_size,
         }
-        resp = await client.get(HF_DATASET_URL, params=params, timeout=20.0)
+        resp = await client.get(HF_DATASET_URL, params=params, timeout=25.0)
         resp.raise_for_status()
         rows = resp.json().get("rows", [])
         if not rows:
@@ -102,7 +113,6 @@ async def fetch_stratified_samples(client: httpx.AsyncClient, per_tier: int) -> 
                 continue
             if prompt in seen_prompts:
                 continue
-            # 시스템 테스트용 더미 프롬프트 제외
             if "text completion model" in prompt.lower():
                 continue
 
@@ -119,12 +129,13 @@ async def fetch_stratified_samples(client: httpx.AsyncClient, per_tier: int) -> 
                 })
 
         offset += page_size
-        print(
-            f"  - 스캔 진행 ({offset}행): "
-            f"Tier1={len(buckets['tier_1'])}/{per_tier}, "
-            f"Tier2={len(buckets['tier_2'])}/{per_tier}, "
-            f"Tier3={len(buckets['tier_3'])}/{per_tier}"
-        )
+        if offset % 500 == 0 or all(len(v) >= per_tier for v in buckets.values()):
+            print(
+                f"  - 스캔 진행 ({offset}행): "
+                f"Tier1={len(buckets['tier_1'])}/{per_tier}, "
+                f"Tier2={len(buckets['tier_2'])}/{per_tier}, "
+                f"Tier3={len(buckets['tier_3'])}/{per_tier}"
+            )
 
     return buckets
 
@@ -162,21 +173,31 @@ async def augment_single_prompt(
                     {"role": "user", "content": sample["original_prompt_en"]},
                 ],
                 "response_format": {"type": "json_object"},
-                "max_completion_tokens": 500,
+                "reasoning_effort": "low",
+                "max_completion_tokens": 1024,
             }
             resp = await client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
-                timeout=30.0,
+                timeout=35.0,
             )
+            if resp.status_code == 400:
+                payload.pop("reasoning_effort", None)
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                    timeout=35.0,
+                )
             resp.raise_for_status()
             data = resp.json()
             usage = data.get("usage", {})
             usage_tracker["aug_prompt_tokens"] += usage.get("prompt_tokens", 0)
             usage_tracker["aug_completion_tokens"] += usage.get("completion_tokens", 0)
 
-            parsed = json.loads(data["choices"][0]["message"]["content"])
+            raw_content = (data["choices"][0]["message"].get("content") or "").strip()
+            parsed = json.loads(raw_content)
             ko_clean = re.sub(r"\s+", " ", (parsed.get("ko_clean") or "").strip())
             ko_noisy = re.sub(r"\s+", " ", (parsed.get("ko_noisy") or "").strip())
         except Exception as e:
@@ -252,8 +273,23 @@ async def resolve_aug_model(client: httpx.AsyncClient, api_key: str, base_url: s
 
 
 async def main():
+    parser = argparse.ArgumentParser(description="HeteroLLM Router 선호도 데이터셋(D_pref) 증강 구축기")
+    parser.add_argument(
+        "--samples-per-tier",
+        type=int,
+        default=None,
+        help="티어당 원본 질문 수 (--keep-test 시 Train 전용 수량, 미지정 시 기본 112/140)",
+    )
+    parser.add_argument(
+        "--keep-test",
+        action="store_true",
+        help="기존 data/d_pref_test.json(90문항)을 그대로 고정하고 중복 없는 Train 데이터만 새로 구축 (공정 A/B 비교용)",
+    )
+    args = parser.parse_args()
+
     start_time = time.perf_counter()
     load_dotenv_file()
+    os.makedirs("data", exist_ok=True)
 
     with open("config.yaml", "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -265,6 +301,29 @@ async def main():
     base_url = cfg["router"].get("openai_base_url", "https://api.openai.com/v1")
     emb_model = cfg["router"].get("embedding_model", "text-embedding-3-small")
 
+    excluded_prompts: Set[str] = set()
+    existing_test_records: List[dict] = []
+    if args.keep_test:
+        if not os.path.exists(TEST_PATH):
+            raise FileNotFoundError(f"--keep-test 사용 시 기존 {TEST_PATH} 파일이 필요합니다.")
+        with open(TEST_PATH, "r", encoding="utf-8") as f:
+            existing_test_records = json.load(f)
+        for rec in existing_test_records:
+            if rec.get("variant") == "en_original":
+                excluded_prompts.add(re.sub(r"\s+", " ", rec["q"].strip()))
+        per_tier = args.samples_per_tier if args.samples_per_tier is not None else 112
+    else:
+        per_tier = args.samples_per_tier if args.samples_per_tier is not None else SAMPLES_PER_TIER
+
+    # 롤백용 자동 백업 (기존 train 파일이 있으면 .backup.json 보존)
+    if os.path.exists(TRAIN_PATH):
+        with open(TRAIN_PATH, "r", encoding="utf-8") as f:
+            prev_len = len(json.load(f))
+        backup_path = f"data/d_pref_train_{prev_len}.backup.json"
+        if not os.path.exists(backup_path):
+            shutil.copy2(TRAIN_PATH, backup_path)
+            print(f"[백업 완료] 기존 Train({prev_len}건) -> {backup_path}")
+
     usage_tracker = {
         "aug_prompt_tokens": 0,
         "aug_completion_tokens": 0,
@@ -275,47 +334,53 @@ async def main():
         aug_model = await resolve_aug_model(client, api_key, base_url, cfg)
         print(f"=== 데이터 증강 모델 선택됨: {aug_model} / 임베딩: {emb_model} ===")
 
-        # 1. 원본 데이터 층화 추출
-        buckets = await fetch_stratified_samples(client, SAMPLES_PER_TIER)
+        buckets = await fetch_stratified_samples(client, per_tier, excluded_prompts)
 
-        # 2. 그룹 단위(Data Leakage 방지!) 80:20 분할 먼저 확정
-        #    같은 원본 질문에서 파생된 (원문/표준한국어/노이즈한국어) 3개는 반드시 같은 세트(Train 또는 Test)에 배치!
         train_raw: List[dict] = []
         test_raw: List[dict] = []
 
-        for tier_key, items in buckets.items():
-            random.shuffle(items)
-            split_idx = int(len(items) * TRAIN_RATIO)
-            train_raw.extend(items[:split_idx])
-            test_raw.extend(items[split_idx:])
+        if args.keep_test:
+            for tier_key, items in buckets.items():
+                train_raw.extend(items)
+            print(
+                f"[2/4] 한국어 번역 및 노이즈 증강 실행 중 "
+                f"(신규 Train 원본 {len(train_raw)}개 / 기존 Test {len(existing_test_records)}개 유지)..."
+            )
+        else:
+            for tier_key, items in buckets.items():
+                random.shuffle(items)
+                split_idx = int(len(items) * TRAIN_RATIO)
+                train_raw.extend(items[:split_idx])
+                test_raw.extend(items[split_idx:])
+            print(
+                f"[2/4] 한국어 번역 및 현실 노이즈 증강 실행 중 "
+                f"(원본 Train {len(train_raw)}개 + Test {len(test_raw)}개)..."
+            )
 
-        print(f"[2/4] 한국어 번역 및 현실 노이즈 증강 실행 중 (원본 Train {len(train_raw)}개 + Test {len(test_raw)}개)...")
         sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
-
-        train_tasks = [
+        train_nested = await asyncio.gather(*[
             augment_single_prompt(client, sem, api_key, base_url, aug_model, s, usage_tracker)
             for s in train_raw
-        ]
-        test_tasks = [
-            augment_single_prompt(client, sem, api_key, base_url, aug_model, s, usage_tracker)
-            for s in test_raw
-        ]
-
-        train_nested = await asyncio.gather(*train_tasks)
-        test_nested = await asyncio.gather(*test_tasks)
-
+        ])
         train_records = [rec for group in train_nested for rec in group]
-        test_records = [rec for group in test_nested for rec in group]
 
-        # 3. Train 데이터셋(라우터 두뇌 D_pref)에 임베딩 벡터 사전 계산
+        if args.keep_test:
+            test_records = existing_test_records
+        else:
+            test_nested = await asyncio.gather(*[
+                augment_single_prompt(client, sem, api_key, base_url, aug_model, s, usage_tracker)
+                for s in test_raw
+            ])
+            test_records = [rec for group in test_nested for rec in group]
+
         await batch_embed_records(client, api_key, base_url, emb_model, train_records, usage_tracker)
 
-    # 4. JSON 파일 저장
-    with open("data/d_pref_train.json", "w", encoding="utf-8") as f:
+    with open(TRAIN_PATH, "w", encoding="utf-8") as f:
         json.dump(train_records, f, ensure_ascii=False, indent=2)
 
-    with open("data/d_pref_test.json", "w", encoding="utf-8") as f:
-        json.dump(test_records, f, ensure_ascii=False, indent=2)
+    if not args.keep_test:
+        with open(TEST_PATH, "w", encoding="utf-8") as f:
+            json.dump(test_records, f, ensure_ascii=False, indent=2)
 
     elapsed = round(time.perf_counter() - start_time, 1)
     est_cost_usd = (
@@ -326,8 +391,8 @@ async def main():
 
     print("\n================ [4/4] 데이터셋 구축 완료 ================")
     print(f" - 소요 시간: {elapsed}초")
-    print(f" - 라우터 기준 데이터 (d_pref_train.json, 80%): 총 {len(train_records)}개 (임베딩 벡터 포함)")
-    print(f" - 실전 검증 테스트셋 (d_pref_test.json,  20%): 총 {len(test_records)}개 (데이터 누수 차단 완료)")
+    print(f" - 라우터 기준 데이터 ({TRAIN_PATH}): 총 {len(train_records)}개 (임베딩 벡터 포함)")
+    print(f" - 실전 검증 테스트셋 ({TEST_PATH}): 총 {len(test_records)}개 ({'기존 고정 유지' if args.keep_test else '신규 20% 분할'})")
     print(
         f" - 총 사용 토큰: 증강 입력 {usage_tracker['aug_prompt_tokens']} / "
         f"증강 출력 {usage_tracker['aug_completion_tokens']} / 임베딩 {usage_tracker['emb_tokens']}"
