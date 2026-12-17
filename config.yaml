@@ -8,6 +8,8 @@ router:
 
 # RouteLLM (arXiv:2406.18665) + Latency & Token Co-Optimization 하이퍼파라미터
 routellm_params:
+  scoring_mode: "ridge"      # "ridge" (전체 D_pref 학습형 Ridge 분류기) | "sw_ranking" (기존 Top-K 이웃)
+  ridge_lambda: 0.45         # L2 정규화 계수 (0.3~0.6 권장: 과적합 방지 및 전 구간 티어 분포 유지)
   gamma: 15.0
   top_k_neighbors: 4
   lambda_latency: 0.020
@@ -16,7 +18,8 @@ routellm_params:
   min_tokens: 64
   max_tokens: 2048
 
-# 3단 다중 모델 구성: 라즈베리파이 로컬 모델 1개 + 서비스 종료 없는 최신 OpenAI GPT-6 모델 2개
+# 완전 동적 N-Tier 모델 풀 (1개 ~ N개 자유 등록 가능)
+# tier_min_p_win / tier_max_p_win 을 수동으로 적지 않아도 각 모델의 params_b 체급에 따라 자동 계산됩니다!
 models:
   - name: "RPi5-Local-Light"
     provider: "ollama"
@@ -26,8 +29,6 @@ models:
     params_b: 0.5
     cost_per_1m_tokens: 0.00
     initial_tps: 14.0
-    tier_min_p_win: 0.00
-    tier_max_p_win: 0.30
 
   - name: "OpenAI-Medium-Luna"
     provider: "openai"
@@ -37,8 +38,6 @@ models:
     params_b: 12.0
     cost_per_1m_tokens: 0.25
     initial_tps: 75.0
-    tier_min_p_win: 0.30
-    tier_max_p_win: 0.65
 
   - name: "OpenAI-Strong-Sol"
     provider: "openai"
@@ -48,5 +47,3 @@ models:
     params_b: 250.0
     cost_per_1m_tokens: 4.50
     initial_tps: 42.0
-    tier_min_p_win: 0.65
-    tier_max_p_win: 1.00

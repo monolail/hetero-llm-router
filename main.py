@@ -16,6 +16,11 @@ from fastapi.responses import HTMLResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 with open("config.yaml", "r", encoding="utf-8") as f:
     CONFIG = yaml.safe_load(f)
 
@@ -188,16 +193,246 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
 
 
 # =====================================================================
-# 2. RouteLLM 공식 (Eq. 9~12) + Top-K 이웃 기반 승률 및 목표 토큰 수 산출
+# 2. 학습형 Ridge 회귀 난이도·토큰 분류기 (Closed-Form L2) + SW Ranking 폴백
 # =====================================================================
-async def load_preference_dataset() -> List[dict]:
+def _l2_normalize(vec: List[float]) -> List[float]:
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return list(vec)
+    return [v / norm for v in vec]
+
+
+def _cholesky_solve_multi(mat: List[List[float]], rhs_list: List[List[float]]) -> List[List[float]]:
+    """순수 파이썬 Cholesky 분해 (A = L L^T)로 대칭 양정치 행렬의 다중 우변 연립방정식 해 계산"""
+    n = len(mat)
+    L = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        row_i = L[i]
+        for j in range(i):
+            row_j = L[j]
+            s = sum(row_i[k] * row_j[k] for k in range(j))
+            row_i[j] = (mat[i][j] - s) / row_j[j]
+        diag = mat[i][i] - sum(row_i[k] * row_i[k] for k in range(i))
+        row_i[i] = math.sqrt(max(diag, 1e-12))
+
+    solutions = []
+    for b in rhs_list:
+        # Forward substitution: L z = b
+        z = [0.0] * n
+        for i in range(n):
+            row_i = L[i]
+            s = sum(row_i[k] * z[k] for k in range(i))
+            z[i] = (b[i] - s) / row_i[i]
+        # Backward substitution: L^T x = z
+        x = [0.0] * n
+        for i in range(n - 1, -1, -1):
+            s = sum(L[k][i] * x[k] for k in range(i + 1, n))
+            x[i] = (z[i] - s) / L[i][i]
+        solutions.append(x)
+    return solutions
+
+
+class RouteLLMRidgeModel:
     """
-    build_dataset.py로 생성된 증강 데이터셋(d_pref_train.json)이 있으면 이를 우선 로드하고,
-    아직 생성 전이라면 기본 INITIAL_PREFERENCE_SEED(15개)로 초기화합니다.
+    전체 선호도 데이터셋(D_pref)의 256차원 임베딩 공간에서 난이도 승률 P(win_strong | q)와
+    목표 토큰 수 log1p(ideal_tokens)를 동시에 학습하는 Closed-Form L2 Ridge 회귀 분류기.
+    - numpy가 설치되어 있으면 BLAS 가속, 없으면 순수 파이썬 Cholesky 분해로 외부 의존성 없이 동작
+    - 서버 기동 시 & 실시간 사용자 피드백(/v1/feedback) 수신 시 즉시 재학습 (1회 수십 ms)
     """
+
+    def __init__(self):
+        self.is_fitted: bool = False
+        self.w_score: List[float] = []
+        self.b_score: float = 0.5
+        self.w_tokens: List[float] = []
+        self.b_tokens: float = math.log1p(256.0)
+        self.ridge_lambda: float = 0.45
+        self.train_samples: int = 0
+        self.fit_time_ms: float = 0.0
+        self.solver_backend: str = "unfitted"
+        self._norm_matrix = None  # numpy (N, D) cache for ultra-fast nearest-neighbor lookup
+
+    def fit(self, d_pref: List[dict], ridge_lambda: float = 0.45) -> bool:
+        t0 = time.perf_counter()
+        valid = [r for r in d_pref if isinstance(r.get("vec"), list) and len(r["vec"]) > 0]
+        n = len(valid)
+        if n < 3:
+            self.is_fitted = False
+            self._norm_matrix = None
+            return False
+
+        d = len(valid[0]["vec"])
+        lam = max(float(ridge_lambda), 1e-4)
+        self.ridge_lambda = lam
+
+        y_score = [float(r["label_win_s"]) for r in valid]
+        y_tok = [math.log1p(max(float(r.get("ideal_tokens", 256)), 1.0)) for r in valid]
+
+        if np is not None:
+            X = np.asarray([r["vec"] for r in valid], dtype=np.float64)
+            norms = np.linalg.norm(X, axis=1, keepdims=True)
+            norms = np.where(norms > 1e-12, norms, 1.0)
+            X = X / norms
+            self._norm_matrix = X
+
+            mu_x = X.mean(axis=0)
+            Xc = X - mu_x
+            ys = np.asarray(y_score, dtype=np.float64)
+            yt = np.asarray(y_tok, dtype=np.float64)
+            mu_ys = float(ys.mean())
+            mu_yt = float(yt.mean())
+            Y_c = np.column_stack([ys - mu_ys, yt - mu_yt])
+
+            if d <= n:
+                # Primal closed-form: (Xc^T Xc + lam I) W = Xc^T Yc
+                A = Xc.T @ Xc + lam * np.eye(d, dtype=np.float64)
+                W = np.linalg.solve(A, Xc.T @ Y_c)
+            else:
+                # Dual closed-form: (Xc Xc^T + lam I) Alpha = Yc, W = Xc^T Alpha
+                K = Xc @ Xc.T + lam * np.eye(n, dtype=np.float64)
+                Alpha = np.linalg.solve(K, Y_c)
+                W = Xc.T @ Alpha
+
+            w_s = W[:, 0]
+            w_t = W[:, 1]
+            self.w_score = w_s.tolist()
+            self.b_score = float(mu_ys - float(np.dot(mu_x, w_s)))
+            self.w_tokens = w_t.tolist()
+            self.b_tokens = float(mu_yt - float(np.dot(mu_x, w_t)))
+            self.solver_backend = "numpy_closed_form"
+        else:
+            X = [_l2_normalize(r["vec"]) for r in valid]
+            self._norm_matrix = X
+
+            mu_x = [sum(X[i][j] for i in range(n)) / n for j in range(d)]
+            Xc = [[X[i][j] - mu_x[j] for j in range(d)] for i in range(n)]
+            mu_ys = sum(y_score) / n
+            mu_yt = sum(y_tok) / n
+            ys_c = [v - mu_ys for v in y_score]
+            yt_c = [v - mu_yt for v in y_tok]
+
+            if d <= n:
+                # Primal (D x D)
+                A = [[0.0] * d for _ in range(d)]
+                rhs_s = [0.0] * d
+                rhs_t = [0.0] * d
+                for i in range(n):
+                    xi = Xc[i]
+                    ysi = ys_c[i]
+                    yti = yt_c[i]
+                    for j in range(d):
+                        xij = xi[j]
+                        rhs_s[j] += xij * ysi
+                        rhs_t[j] += xij * yti
+                        row_j = A[j]
+                        for k in range(j, d):
+                            row_j[k] += xij * xi[k]
+                for j in range(d):
+                    A[j][j] += lam
+                    for k in range(j + 1, d):
+                        A[k][j] = A[j][k]
+                w_s, w_t = _cholesky_solve_multi(A, [rhs_s, rhs_t])
+            else:
+                # Dual (N x N)
+                K = [[0.0] * n for _ in range(n)]
+                for i in range(n):
+                    xi = Xc[i]
+                    for j in range(i, n):
+                        val = sum(a * b for a, b in zip(xi, Xc[j]))
+                        K[i][j] = val
+                        K[j][i] = val
+                    K[i][i] += lam
+                alpha_s, alpha_t = _cholesky_solve_multi(K, [ys_c, yt_c])
+                w_s = [sum(Xc[i][j] * alpha_s[i] for i in range(n)) for j in range(d)]
+                w_t = [sum(Xc[i][j] * alpha_t[i] for i in range(n)) for j in range(d)]
+
+            self.w_score = w_s
+            self.b_score = mu_ys - sum(mu_x[j] * w_s[j] for j in range(d))
+            self.w_tokens = w_t
+            self.b_tokens = mu_yt - sum(mu_x[j] * w_t[j] for j in range(d))
+            self.solver_backend = "pure_python_cholesky"
+
+        self.train_samples = n
+        self.fit_time_ms = round((time.perf_counter() - t0) * 1000, 2)
+        self.is_fitted = True
+        return True
+
+    def predict(self, q_vec: List[float], d_pref: List[dict], params: dict) -> dict:
+        start_t = time.perf_counter()
+        q_norm = _l2_normalize(q_vec)
+
+        ridge_p = sum(w * x for w, x in zip(self.w_score, q_norm)) + self.b_score
+        ridge_log_tok = sum(w * x for w, x in zip(self.w_tokens, q_norm)) + self.b_tokens
+        ridge_tokens = max(1.0, math.expm1(max(0.0, min(ridge_log_tok, 10.0))))
+
+        # 최근접 D_pref 레퍼런스 조회 (UI 투명성 + 고유사도 실시간 피드백 블렌딩용)
+        best_sim = -1.0
+        nearest_sample = None
+        if d_pref:
+            if np is not None and self._norm_matrix is not None and len(self._norm_matrix) == len(d_pref):
+                sims = self._norm_matrix @ np.asarray(q_norm, dtype=np.float64)
+                best_idx = int(np.argmax(sims))
+                best_sim = float(sims[best_idx])
+                nearest_sample = d_pref[best_idx]
+            elif self._norm_matrix is not None and len(self._norm_matrix) == len(d_pref):
+                for idx, vec_norm in enumerate(self._norm_matrix):
+                    sim = sum(a * b for a, b in zip(q_norm, vec_norm))
+                    if sim > best_sim:
+                        best_sim = sim
+                        nearest_sample = d_pref[idx]
+            else:
+                for sample in d_pref:
+                    sim = cosine_similarity(q_norm, sample["vec"])
+                    if sim > best_sim or nearest_sample is None:
+                        best_sim = sim
+                        nearest_sample = sample
+        if best_sim < 0.0 and nearest_sample is None:
+            best_sim = 0.0
+
+        # 직전 피드백(/v1/feedback) 등으로 거의 동일한 질문(sim >= 0.90)이 존재하면 즉시 우선 반영
+        scoring_method = "ridge_closed_form"
+        p_win_strong = ridge_p
+        pred_tokens_float = ridge_tokens
+        if best_sim >= 0.90 and nearest_sample is not None:
+            blend_w = min(0.75, 0.55 + (best_sim - 0.90) * 2.0)
+            p_win_strong = blend_w * float(nearest_sample["label_win_s"]) + (1.0 - blend_w) * ridge_p
+            pred_tokens_float = blend_w * float(nearest_sample["ideal_tokens"]) + (1.0 - blend_w) * ridge_tokens
+            scoring_method = "ridge+feedback_blend"
+
+        p_win_strong = max(0.001, min(0.999, p_win_strong))
+        bt_logit_diff = math.log(p_win_strong / (1.0 - p_win_strong))
+
+        predicted_tokens = int(round(pred_tokens_float))
+        predicted_tokens = max(params["min_tokens"], min(predicted_tokens, params["max_tokens"]))
+
+        calc_ms = round((time.perf_counter() - start_t) * 1000, 3)
+        return {
+            "p_win_strong": round(p_win_strong, 4),
+            "bt_logit_diff": round(bt_logit_diff, 4),
+            "predicted_target_tokens": predicted_tokens,
+            "max_similarity": round(best_sim, 4),
+            "nearest_reference_query": nearest_sample["q"] if nearest_sample else "",
+            "scoring_method": scoring_method,
+            "calc_overhead_ms": calc_ms,
+        }
+
+
+D_PREF_CACHE: List[dict] = []
+RIDGE_MODEL = RouteLLMRidgeModel()
+
+
+async def load_preference_dataset(force_reload: bool = False) -> List[dict]:
+    """
+    build_dataset.py로 생성된 증강 데이터셋(d_pref_train.json)을 우선 로드해 메모리에 캐싱하고,
+    Closed-Form Ridge 분류기를 자동 학습합니다.
+    """
+    global D_PREF_CACHE
+    if D_PREF_CACHE and not force_reload and RIDGE_MODEL.is_fitted:
+        return D_PREF_CACHE
+
     raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
 
-    # d_pref_train.json 파일이 존재하는데 Redis에 아직 옛날 소량 시드(<=20개)만 들어있다면 자동 교체 로드!
+    # d_pref_train.json 파일이 존재하는데 Redis에 아직 옛날 소량 시드만 들어있다면 자동 교체 로드
     if os.path.exists("data/d_pref_train.json"):
         with open("data/d_pref_train.json", "r", encoding="utf-8") as f:
             file_records = json.load(f)
@@ -207,7 +442,7 @@ async def load_preference_dataset() -> List[dict]:
             for rec in file_records:
                 pipe.rpush("routellm:d_pref_v2", json.dumps(rec, ensure_ascii=False))
             await pipe.execute()
-            print(f"=== [D_pref 로드 완료] d_pref_train.json에서 총 {len(file_records)}개 증강 데이터 적재 ===")
+            print(f"=== [D_pref 로드 완료] data/d_pref_train.json에서 총 {len(file_records)}개 증강 데이터 적재 ===")
             raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
     elif not raw_list:
         for item in INITIAL_PREFERENCE_SEED:
@@ -221,7 +456,14 @@ async def load_preference_dataset() -> List[dict]:
             await redis_client.rpush("routellm:d_pref_v2", json.dumps(record, ensure_ascii=False))
         raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
 
-    return [json.loads(r) for r in raw_list]
+    D_PREF_CACHE = [json.loads(r) for r in raw_list]
+    ridge_lam = float(CONFIG.get("routellm_params", {}).get("ridge_lambda", 0.45))
+    if RIDGE_MODEL.fit(D_PREF_CACHE, ridge_lambda=ridge_lam):
+        print(
+            f"=== [Ridge 분류기 학습 완료] 샘플 {RIDGE_MODEL.train_samples}개, "
+            f"λ={RIDGE_MODEL.ridge_lambda}, 소요 {RIDGE_MODEL.fit_time_ms}ms ({RIDGE_MODEL.solver_backend}) ==="
+        )
+    return D_PREF_CACHE
 
 
 def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]) -> dict:
@@ -267,8 +509,18 @@ def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]
         "predicted_target_tokens": predicted_tokens,
         "max_similarity": round(best_sim, 4),
         "nearest_reference_query": nearest_sample["q"] if nearest_sample else "",
+        "scoring_method": "sw_ranking",
         "calc_overhead_ms": calc_ms,
     }
+
+
+def predict_query_difficulty_and_tokens(q_vec: List[float], d_pref: List[dict]) -> dict:
+    """config.yaml의 scoring_mode에 따라 학습형 Ridge 분류기 또는 기존 SW Ranking을 선택 실행"""
+    params = CONFIG["routellm_params"]
+    mode = str(params.get("scoring_mode", "ridge")).strip().lower()
+    if mode == "ridge" and RIDGE_MODEL.is_fitted:
+        return RIDGE_MODEL.predict(q_vec, d_pref, params)
+    return routellm_sw_ranking_and_token_predict(q_vec, d_pref)
 
 
 def routellm_matrix_factorization_win_prob(model_capability: float, sw_p_win_s: float) -> float:
@@ -277,12 +529,23 @@ def routellm_matrix_factorization_win_prob(model_capability: float, sw_p_win_s: 
 
 
 # =====================================================================
-# 3. 3단 모델 풀(라즈베리파이 1개 + OpenAI 2개) 자동 검증 및 티어 구축
+# 3. 완전 동적 N-Tier 모델 풀 자동 검증 및 체급 비례 담당 구역 계산
 # =====================================================================
+def compute_physical_capability_ceiling(params_b: float) -> float:
+    """
+    모델의 실제 파라미터 규모(params_b)에 기반한 물리적 난이도 상한선(0.0 ~ 1.0) 산출
+    - 0.5B  -> ~0.09 (초단순 인사/단답 전용으로 자동 보호)
+    - 3.0B  -> ~0.30 (간단한 요약/일상 질문)
+    - 12.0B -> ~0.56 (일반 개념 설명/번역/중간 난이도)
+    - 100B+ -> 1.00  (고난도 코딩/아키텍처/심층 추론)
+    """
+    return round(min(0.95, max(0.08, math.log1p(max(params_b, 0.1)) / math.log1p(100.0))), 2)
+
+
 async def discover_and_build_tiers():
     """
-    config.yaml의 모델 목록을 읽고, OpenAI API의 경우 현재 계정에서 활성화된(서비스 종료되지 않은)
-    모델 ID를 확인하여 3단 티어(Tier 1: RPi 0.5B -> Tier 2: OpenAI 경량 -> Tier 3: OpenAI 고성능)를 구축합니다.
+    config.yaml에 등록된 N개(1개~무제한)의 모델을 읽어 OpenAI 활성 모델을 자동 검증하고,
+    파라미터 크기와 비용 순으로 정렬한 뒤 체급 비례 담당 구역(Zone)을 완전 동적으로 할당합니다.
     """
     global AUTO_TIERS
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -308,7 +571,6 @@ async def discover_and_build_tiers():
         provider = m_cfg["provider"]
         chosen_model = m_cfg["model"]
 
-        # OpenAI 모델인 경우 fallback_models 리스트 중 현재 계정에 살아있는 최신 모델을 자동 선택!
         if provider == "openai" and available_openai_models:
             for cand in m_cfg.get("fallback_models", [chosen_model]):
                 if cand in available_openai_models:
@@ -323,19 +585,48 @@ async def discover_and_build_tiers():
             "parameter_size_b": float(m_cfg["params_b"]),
             "cost_per_1m_tokens": float(m_cfg["cost_per_1m_tokens"]),
             "initial_tps": float(m_cfg["initial_tps"]),
-            "tier_min_p_win": float(m_cfg["tier_min_p_win"]),
-            "tier_max_p_win": float(m_cfg["tier_max_p_win"]),
+            "manual_min_p_win": m_cfg.get("tier_min_p_win"),
+            "manual_max_p_win": m_cfg.get("tier_max_p_win"),
         })
 
     discovered.sort(key=lambda x: (x["parameter_size_b"], x["cost_per_1m_tokens"]))
+    total_n = len(discovered)
     min_log = math.log1p(discovered[0]["parameter_size_b"]) if discovered else 0.0
     max_log = math.log1p(discovered[-1]["parameter_size_b"]) if discovered else 1.0
     span = max(max_log - min_log, 1e-5)
 
+    prev_max = 0.0
     for idx, item in enumerate(discovered):
+        item["tier_index"] = idx
+        item["total_tiers"] = total_n
         item["tier_id"] = f"tier_{idx + 1}"
-        norm_p = (math.log1p(item["parameter_size_b"]) - min_log) / span
-        item["capability_score"] = round(0.25 + norm_p * 0.70, 4)
+        item["is_strongest"] = (idx == total_n - 1)
+
+        if total_n == 1:
+            item["capability_score"] = 0.95
+            tier_min, tier_max = 0.00, 1.00
+        else:
+            norm_p = (math.log1p(item["parameter_size_b"]) - min_log) / span
+            item["capability_score"] = round(0.25 + norm_p * 0.70, 4)
+
+            if item["manual_min_p_win"] is not None and item["manual_max_p_win"] is not None:
+                tier_min = float(item["manual_min_p_win"])
+                tier_max = float(item["manual_max_p_win"])
+            else:
+                tier_min = round(prev_max, 2)
+                if idx == total_n - 1:
+                    tier_max = 1.00
+                else:
+                    phys_cap = compute_physical_capability_ceiling(item["parameter_size_b"])
+                    # 남은 상위 티어들을 위해 최소 여유 구간을 남기면서 물리적 체급 상한 적용
+                    remaining = total_n - 1 - idx
+                    max_allowed = round(1.00 - 0.10 * remaining, 2)
+                    tier_max = round(min(max(phys_cap, tier_min + 0.05), max_allowed), 2)
+
+        item["tier_min_p_win"] = tier_min
+        item["tier_max_p_win"] = tier_max
+        prev_max = tier_max
+
         tps_key = f"node_tps:{item['tier_id']}"
         if not await redis_client.exists(tps_key):
             await redis_client.set(tps_key, item["initial_tps"])
@@ -344,10 +635,13 @@ async def discover_and_build_tiers():
         METRIC_QUEUE_TOKENS.labels(tier=item["tier_id"], model=item["model"]).set(0.0)
 
     AUTO_TIERS = discovered
-    print(f"=== [3-Tier 모델 풀 구축 완료] 총 {len(AUTO_TIERS)}개 모델 활성화 ===")
+    print(f"=== [Dynamic {total_n}-Tier 모델 풀 구축 완료] 총 {total_n}개 모델 활성화 ===")
     for t in AUTO_TIERS:
-        print(f" -> {t['tier_id']} [{t['provider']}] {t['model']} "
-              f"(Zone: {t['tier_min_p_win']:.2f}~{t['tier_max_p_win']:.2f}, Cost: ${t['cost_per_1m_tokens']}/1M)")
+        print(
+            f" -> {t['tier_id']} [{t['provider']}] {t['model']} "
+            f"(Params: {t['parameter_size_b']}B, Zone: {t['tier_min_p_win']:.2f}~{t['tier_max_p_win']:.2f}, "
+            f"Cost: ${t['cost_per_1m_tokens']}/1M)"
+        )
 
 
 async def select_optimal_model_routellm_latency(
@@ -419,7 +713,8 @@ async def invoke_model_backend(
     provider = tier_info["provider"]
     base_url = tier_info["base_url"]
     model_name = tier_info["model"]
-    tier_id = tier_info.get("tier_id", "tier_1")
+    is_strongest = bool(tier_info.get("is_strongest", False))
+    tier_max_zone = float(tier_info.get("tier_max_p_win", 1.0))
 
     async with httpx.AsyncClient(timeout=90.0) as client:
         if provider == "openai":
@@ -429,13 +724,12 @@ async def invoke_model_backend(
 
             is_reasoning_model = model_name.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
 
-            # [핵심 최적화] 난이도(tier)에 따라 내부 사고 강도(reasoning_effort)와 여유 버퍼를 동적 배정!
-            # - 추론 모델은 보이지 않는 reasoning_tokens가 max_completion_tokens를 먼저 소모하므로
-            #   충분한 여유(headroom)를 주지 않으면 텍스트를 1글자도 못 찍고 빈 문자열("")을 반환함!
+            # [동적 N-Tier 추론 강도 & 추론 버퍼 제어]
+            # 최상위 티어(is_strongest)가 아닌 경량/중간 추론 모델은 low + 최소 2048 버퍼(1024 고갈 재시도 제거!)
             if is_reasoning_model:
-                if tier_id == "tier_2" and p_win_s < 0.65:
+                if not is_strongest and p_win_s <= tier_max_zone:
                     effort = "low"
-                    effective_cap = max(max_tokens * 2, 1024)
+                    effective_cap = max(max_tokens * 3, 2048)
                 else:
                     effort = "medium"
                     effective_cap = max(max_tokens * 3, 2500)
@@ -483,7 +777,7 @@ async def invoke_model_backend(
                     f"[WARN] {model_name} 추론 토큰 고갈(reasoning_tokens={reasoning_tokens})로 빈 응답 감지 -> "
                     f"max_completion_tokens={retry_cap}로 자동 재시도"
                 )
-                data = await _call_openai(retry_cap, "low" if tier_id == "tier_2" else "medium")
+                data = await _call_openai(retry_cap, "medium" if is_strongest else "low")
                 choice = data["choices"][0]
                 content = (choice["message"].get("content") or "").strip()
                 usage = data.get("usage", {})
@@ -512,7 +806,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="HeteroLLM Router v0.5 (1 RPi Local + 2 OpenAI Cloud Multi-Tier Engine)",
+    title="HeteroLLM Router v0.2.0 (Dynamic N-Tier Multi-Model Engine)",
     lifespan=lifespan,
 )
 
@@ -559,8 +853,19 @@ async def get_auto_tiers():
 async def refresh_tiers():
     await redis_client.delete("routellm:d_pref_v2")
     await discover_and_build_tiers()
-    await load_preference_dataset()
-    return {"status": "refreshed", "total_tiers": len(AUTO_TIERS), "tiers": AUTO_TIERS}
+    await load_preference_dataset(force_reload=True)
+    return {
+        "status": "refreshed",
+        "total_tiers": len(AUTO_TIERS),
+        "tiers": AUTO_TIERS,
+        "ridge_model": {
+            "fitted": RIDGE_MODEL.is_fitted,
+            "train_samples": RIDGE_MODEL.train_samples,
+            "lambda": RIDGE_MODEL.ridge_lambda,
+            "fit_time_ms": RIDGE_MODEL.fit_time_ms,
+            "backend": RIDGE_MODEL.solver_backend,
+        },
+    }
 
 
 @app.post("/v1/feedback")
@@ -583,9 +888,15 @@ async def submit_feedback(fb: FeedbackRequest):
 
     METRIC_FEEDBACK.labels(satisfied="true" if fb.satisfied else "false").inc()
 
+    # [동적 N-Tier 피드백 보정] 모델이 2개든 5개든 현재 티어 인덱스를 찾아 동적으로 유지/승격
+    if not AUTO_TIERS:
+        await discover_and_build_tiers()
+    curr_idx = next((i for i, t in enumerate(AUTO_TIERS) if t["tier_id"] == routed_tier), 0)
+    curr_tier_obj = AUTO_TIERS[curr_idx]
+
     if fb.satisfied:
-        tier_default_labels = {"tier_1": 0.12, "tier_2": 0.48, "tier_3": 0.90}
-        new_label_win_s = tier_default_labels.get(routed_tier, prev_p_win_s)
+        # 현재 티어 구역의 중앙값으로 라벨 안정화
+        new_label_win_s = round((curr_tier_obj["tier_min_p_win"] + curr_tier_obj["tier_max_p_win"]) / 2.0, 2)
         new_ideal_tokens = max(params["min_tokens"], min(int(max(used_tokens, 64) * 1.15), params["max_tokens"]))
         action_msg = (
             f"[좋아요 -> D_pref 반영] '{routed_tier}' 모델 유지(win_s={new_label_win_s}) 및 "
@@ -599,12 +910,13 @@ async def submit_feedback(fb: FeedbackRequest):
             new_label_win_s = prev_p_win_s
             action_msg = f"[싫어요(길이 과다)] 캐시 삭제 + 목표 토큰 감량({prev_target} -> {new_ideal_tokens})"
         else:
-            # 현재 티어보다 한 단계 높은 티어의 난이도 점수로 즉시 승격! (Tier 1 -> Tier 2 -> Tier 3)
-            escalate_map = {"tier_1": 0.50, "tier_2": 0.92, "tier_3": 0.98}
-            new_label_win_s = escalate_map.get(routed_tier, 0.92)
+            # 동적 N-Tier 승격: 현재 티어 인덱스 + 1 (최상위 티어면 상한 유지)
+            next_idx = min(curr_idx + 1, len(AUTO_TIERS) - 1)
+            next_tier_obj = AUTO_TIERS[next_idx]
+            new_label_win_s = round((next_tier_obj["tier_min_p_win"] + next_tier_obj["tier_max_p_win"]) / 2.0, 2)
             new_ideal_tokens = min(int(prev_target * 1.40), params["max_tokens"])
             action_msg = (
-                f"[싫어요 -> 상위 티어 승격] 캐시 삭제 + 난이도 라벨 상향({prev_p_win_s} -> {new_label_win_s}) + "
+                f"[싫어요 -> {next_tier_obj['tier_id']} 승격] 캐시 삭제 + 난이도 라벨 상향({prev_p_win_s} -> {new_label_win_s}) + "
                 f"목표 토큰 +40% 증량({prev_target} -> {new_ideal_tokens})"
             )
 
@@ -626,6 +938,11 @@ async def submit_feedback(fb: FeedbackRequest):
             "ideal_tokens": new_ideal_tokens,
         }
         await redis_client.rpush("routellm:d_pref_v2", json.dumps(new_record, ensure_ascii=False))
+        d_pref.append(new_record)
+
+    # 실시간 피드백 반영 즉시 Ridge 분류기 재학습 (수십 ms)
+    ridge_lam = float(params.get("ridge_lambda", 0.45))
+    RIDGE_MODEL.fit(d_pref, ridge_lambda=ridge_lam)
 
     return {
         "status": "d_pref_updated",
@@ -633,6 +950,7 @@ async def submit_feedback(fb: FeedbackRequest):
         "previous_target_tokens": prev_target,
         "updated_target_tokens": new_ideal_tokens,
         "updated_win_strong_label": new_label_win_s,
+        "ridge_retrained_ms": RIDGE_MODEL.fit_time_ms,
         "action_taken": action_msg,
     }
 
@@ -674,9 +992,9 @@ async def chat_completions(req: ChatRequest):
     # [Step 1] 쿼리 임베딩 벡터 추출 (OpenAI text-embedding-3-small + Redis 캐시)
     q_vec = await get_query_embedding(user_prompt)
 
-    # [Step 2] RouteLLM 식 (9)~(10)으로 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
+    # [Step 2] 학습형 Ridge 분류기 (또는 SW Ranking)로 난이도 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
     d_pref = await load_preference_dataset()
-    sw_res = routellm_sw_ranking_and_token_predict(q_vec, d_pref)
+    sw_res = predict_query_difficulty_and_tokens(q_vec, d_pref)
     p_win_s = sw_res["p_win_strong"]
 
     if req.max_tokens is not None and req.max_tokens > 0:
@@ -688,7 +1006,7 @@ async def chat_completions(req: ChatRequest):
         target_tokens = max(params["min_tokens"], min(target_tokens, params["max_tokens"]))
         hard_limit_tokens = min(int(target_tokens * params["safety_buffer_ratio"]), params["max_tokens"])
 
-    # [Step 3] 3단 티어(라즈베리파이 1개 + OpenAI 2개) 중 최적 모델 선정
+    # [Step 3] Dynamic N-Tier 모델 풀 중 최적 모델 선정
     chosen_tier, all_evals = await select_optimal_model_routellm_latency(sw_res, target_tokens)
     tier_id = chosen_tier["tier_id"]
 
@@ -774,6 +1092,7 @@ async def chat_completions(req: ChatRequest):
         "router_meta": {
             "request_id": request_id,
             "cache_hit": False,
+            "scoring_method": sw_res.get("scoring_method", "ridge_closed_form"),
             "routellm_p_win_strong": p_win_s,
             "nearest_d_pref_similarity": sw_res["max_similarity"],
             "nearest_d_pref_query": sw_res["nearest_reference_query"],
@@ -834,7 +1153,7 @@ async def feedback_banner_demo_ui():
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>3-Tier RouteLLM (1 RPi + 2 OpenAI) UI</title>
+  <title>HeteroLLM Dynamic N-Tier Router UI</title>
   <style>
     body { font-family: 'Pretendard', sans-serif; max-width: 900px; margin: 30px auto; background: #0f172a; color: #f8fafc; padding: 0 20px; }
     .card { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 18px; border: 1px solid #334155; }
@@ -852,10 +1171,10 @@ async def feedback_banner_demo_ui():
   </style>
 </head>
 <body>
-  <h2>3-Tier RouteLLM Engine (RPi 0.5B + OpenAI Medium + OpenAI Strong)</h2>
+  <h2>HeteroLLM Dynamic N-Tier Router Engine (v0.2.0)</h2>
   <div class="card">
     <textarea id="prompt" placeholder="질문을 입력하세요">클라우드 컴퓨팅과 온프레미스 서버의 차이점을 설명해줘</textarea>
-    <button class="btn-primary" onclick="sendChat()">질문 보내기 (3-Tier 자동 라우팅)</button>
+    <button class="btn-primary" onclick="sendChat()">질문 보내기 (Dynamic N-Tier 자동 라우팅)</button>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
@@ -878,7 +1197,7 @@ async def feedback_banner_demo_ui():
     async function sendChat() {
       const prompt = document.getElementById("prompt").value;
       document.getElementById("resultCard").style.display = "block";
-      document.getElementById("answerText").innerText = "RouteLLM 3-Tier 수식 계산 및 추론 중...";
+      document.getElementById("answerText").innerText = "Dynamic N-Tier RouteLLM 수식 계산 및 추론 중...";
       document.getElementById("feedbackBanner").style.display = "none";
       document.getElementById("feedbackStatus").innerText = "";
 
@@ -892,6 +1211,7 @@ async def feedback_banner_demo_ui():
       currentReqId = m.request_id;
 
       document.getElementById("metaBadges").innerHTML = `
+        <span class="meta-tag">분류기: <b>${m.scoring_method || 'ridge'}</b></span>
         <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b></span>
         <span class="meta-tag">선택 티어: <b>${m.routed_tier} [${m.routed_provider}] ${m.routed_model}</b></span>
         <span class="meta-tag">추론 강도(Effort): <b>${m.applied_reasoning_effort}</b> (내부사고 ${m.actual_reasoning_tokens} tok)</span>
@@ -928,3 +1248,4 @@ async def feedback_banner_demo_ui():
 </body>
 </html>
 """
+
