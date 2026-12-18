@@ -78,7 +78,7 @@ xychart-beta
 
 ### 3.3 Live Grafana Monitoring Dashboard
 
-![Grafana Dashboard](results/grafana_dashboard.jpg)
+![Grafana Dashboard](results/grafana_dashboard.png)
 
 ---
 
