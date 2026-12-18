@@ -78,7 +78,7 @@ xychart-beta
 
 ### 3.3 실시간 Grafana 관제 대시보드
 
-![Grafana Dashboard](results/grafana_dashboard.jpg)
+![Grafana Dashboard](results/grafana_dashboard.png)
 
 ---
 
