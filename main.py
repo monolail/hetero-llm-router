@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import math
@@ -42,9 +43,6 @@ redis_client = redis.from_url(CONFIG["router"]["redis_url"], decode_responses=Tr
 AUTO_TIERS: List[dict] = []
 EMBED_DIM = 256
 
-# =====================================================================
-# 0. Prometheus 실시간 관제 메트릭 정의 (/metrics 엔드포인트용)
-# =====================================================================
 METRIC_REQUESTS = Counter(
     "router_requests_total",
     "Total LLM requests routed by tier, model, provider, and cache status",
@@ -125,9 +123,7 @@ INITIAL_PREFERENCE_SEED = [
 ]
 
 
-# =====================================================================
-# 1. 임베딩 벡터 추출 (OpenAI text-embedding-3-small 우선 + 로컬 백업)
-# =====================================================================
+# 임베딩 벡터 추출 (OpenAI text-embedding-3-small 우선 + 로컬 백업)
 def local_fallback_embedding(text: str) -> List[float]:
     cleaned = re.sub(r"\s+", " ", text.strip().lower())
     vec = [0.0] * EMBED_DIM
@@ -191,10 +187,6 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
     n2 = math.sqrt(sum(b * b for b in v2)) or 1.0
     return dot / (n1 * n2)
 
-
-# =====================================================================
-# 2. 학습형 Ridge 회귀 난이도·토큰 분류기 (Closed-Form L2) + SW Ranking 폴백
-# =====================================================================
 def _l2_normalize(vec: List[float]) -> List[float]:
     norm = math.sqrt(sum(v * v for v in vec))
     if norm <= 1e-12:
@@ -447,7 +439,6 @@ class RouteLLMRidgeModel:
         start_t = time.perf_counter()
         q_norm = _l2_normalize(q_vec)
 
-        # 유사도 벡터 1회 계산으로 RBF 커널 추론 + 최근접 D_pref 조회를 동시에 처리
         best_sim = -1.0
         nearest_sample = None
         sims_vec = None
@@ -489,7 +480,6 @@ class RouteLLMRidgeModel:
 
         model_tokens = max(1.0, math.expm1(max(0.0, min(model_log_tok, 10.0))))
 
-        # 직전 피드백(/v1/feedback) 등으로 거의 동일한 질문(sim >= 0.90)이 존재하면 즉시 우선 반영
         scoring_method = base_method
         p_win_strong = model_p
         pred_tokens_float = model_tokens
@@ -641,10 +631,6 @@ def routellm_matrix_factorization_win_prob(model_capability: float, sw_p_win_s: 
     margin = (model_capability - sw_p_win_s) * 6.0
     return round(1.0 / (1.0 + math.exp(-margin)), 4)
 
-
-# =====================================================================
-# 3. 완전 동적 N-Tier 모델 풀 자동 검증 및 체급 비례 담당 구역 계산
-# =====================================================================
 def compute_physical_capability_ceiling(params_b: float) -> float:
     """
     모델의 실제 파라미터 규모(params_b)에 기반한 물리적 난이도 상한선(0.0 ~ 1.0) 산출
@@ -732,7 +718,6 @@ async def discover_and_build_tiers():
                     tier_max = 1.00
                 else:
                     phys_cap = compute_physical_capability_ceiling(item["parameter_size_b"])
-                    # 남은 상위 티어들을 위해 최소 여유 구간을 남기면서 물리적 체급 상한 적용
                     remaining = total_n - 1 - idx
                     max_allowed = round(1.00 - 0.10 * remaining, 2)
                     tier_max = round(min(max(phys_cap, tier_min + 0.05), max_allowed), 2)
@@ -766,8 +751,11 @@ async def select_optimal_model_routellm_latency(
         await discover_and_build_tiers()
 
     params = CONFIG["routellm_params"]
-    lambda_lat = float(params["lambda_latency"])
-    lambda_cost = float(params["lambda_cost"])
+    lambda_lat = float(params.get("lambda_latency", 0.035))
+    lambda_cost = float(params.get("lambda_cost", 0.060))
+    zone_base = float(params.get("zone_match_bonus", 0.75))
+    zone_over = float(params.get("zone_overflow_bonus", 0.20))
+    soft_margin = max(float(params.get("zone_soft_margin", 0.05)), 0.0)
     p_win_s = sw_result["p_win_strong"]
 
     evaluations = []
@@ -786,9 +774,19 @@ async def select_optimal_model_routellm_latency(
         is_qualified = (p_win_s <= tier_max)
 
         if not is_qualified:
+            zone_match_bonus = 0.0
             utility_score = round(-100.0 + p_win_m - (lambda_lat * est_latency_sec), 4)
         else:
-            zone_match_bonus = 1.0 if (tier_min <= p_win_s <= tier_max) else 0.2
+            if tier_min <= p_win_s <= tier_max:
+                eff_margin = min(soft_margin, (tier_max - tier_min) * 0.15)
+                if (not t.get("is_strongest", False)) and eff_margin > 0.0 and (tier_max - p_win_s) < eff_margin:
+                    margin_ratio = max(0.0, (tier_max - p_win_s) / eff_margin)
+                    zone_match_bonus = round(zone_over + (zone_base - zone_over) * margin_ratio, 4)
+                else:
+                    zone_match_bonus = zone_base
+            else:
+                zone_match_bonus = zone_over
+
             utility_score = round(
                 zone_match_bonus + p_win_m - (lambda_lat * est_latency_sec) - (lambda_cost * est_cost),
                 4,
@@ -802,6 +800,7 @@ async def select_optimal_model_routellm_latency(
             "node_name": t["node_name"],
             "qualified": is_qualified,
             "tier_zone": f"{tier_min:.2f} ~ {tier_max:.2f}",
+            "zone_bonus": zone_match_bonus,
             "p_win_m": p_win_m,
             "queued_tokens": int(queued_tokens),
             "measured_tps": round(measured_tps, 2),
@@ -838,8 +837,6 @@ async def invoke_model_backend(
 
             is_reasoning_model = model_name.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
 
-            # [동적 N-Tier 추론 강도 & 추론 버퍼 제어]
-            # 최상위 티어(is_strongest)가 아닌 경량/중간 추론 모델은 low + 최소 2048 버퍼(1024 고갈 재시도 제거!)
             if is_reasoning_model:
                 if not is_strongest and p_win_s <= tier_max_zone:
                     effort = "low"
@@ -865,7 +862,6 @@ async def invoke_model_backend(
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
                 )
-                # 일부 모델이 reasoning_effort 파라미터를 미지원(400)할 경우 제거 후 즉시 재시도
                 if resp.status_code == 400 and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort", None)
                     resp = await client.post(
@@ -883,8 +879,6 @@ async def invoke_model_backend(
             usage = data.get("usage", {})
             reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
 
-            # [안전장치: Reasoning Token Starvation 자동 복구]
-            # 내부 사고 토큰이 상한을 다 써버려서 빈 답변("")이 왔다면 상한을 2배로 늘려 1회 자동 재시도!
             if not content and finish_reason == "length":
                 retry_cap = max(effective_cap * 2, 4096)
                 print(
@@ -912,6 +906,97 @@ async def invoke_model_backend(
             return content, data.get("prompt_eval_count", 0), data.get("eval_count", 0), 0, "local"
 
 
+def _is_transient_backend_error(exc: Exception) -> bool:
+    """503/429/5xx 또는 네트워크 타임아웃처럼 짧은 재시도로 회복 가능한 일시적 오류 여부 판별"""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response is not None and exc.response.status_code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+        return True
+    return False
+
+
+def build_smart_fallback_chain(chosen_tier: dict, all_tiers: List[dict]) -> List[dict]:
+    """
+    [품질 보존형 동적 N-Tier 스마트 폴백 체인]
+    1순위: 현재 티어보다 상위 티어 (가까운 상위 모델부터 순차 승격 -> 답변 품질 보호!)
+    2순위: 현재 티어보다 하위 티어 (가까운 하위 모델부터 최하위 로컬 모델까지 순차 하강 -> 서비스 생존 보장!)
+    예) 3-Tier에서 tier_2 장애 시: tier_3 (우회 승격) -> tier_1 (외부 API 전체 장애 시 최후 폴백)
+    """
+    if not all_tiers:
+        return []
+    curr_idx = next((i for i, t in enumerate(all_tiers) if t["tier_id"] == chosen_tier["tier_id"]), 0)
+    upward = all_tiers[curr_idx + 1:]
+    downward = list(reversed(all_tiers[:curr_idx]))
+    return upward + downward
+
+
+async def invoke_with_smart_fallback(
+    chosen_tier: dict,
+    messages: List[dict],
+    max_tokens: int,
+    p_win_s: float = 0.5,
+    retry_delay_sec: float = 0.8,
+) -> tuple[dict, str, int, int, int, str, bool, str]:
+    """
+    1) 선택된 티어 1차 호출
+    2) 일시 오류(503/429/타임아웃 등)면 동일 티어 1회 짧은 재시도 (비용·품질 그대로 보존)
+    3) 여전히 실패하면 build_smart_fallback_chain 순서대로 상위 티어 우선 우회 -> 최후에만 하위/로컬 폴백
+    """
+    orig_tid = chosen_tier["tier_id"]
+    orig_model = chosen_tier["model"]
+    last_exc: Optional[Exception] = None
+
+    try:
+        content, p_tok, c_tok, r_tok, effort = await invoke_model_backend(
+            chosen_tier, messages, max_tokens, p_win_s=p_win_s
+        )
+        return chosen_tier, content, p_tok, c_tok, r_tok, effort, False, "none"
+    except Exception as e:
+        last_exc = e
+        if _is_transient_backend_error(e):
+            print(
+                f"[WARN] {orig_tid}({orig_model}) 일시 오류 감지 -> {retry_delay_sec}초 후 동일 티어 1회 재시도: {e}"
+            )
+            await asyncio.sleep(retry_delay_sec)
+            try:
+                content, p_tok, c_tok, r_tok, effort = await invoke_model_backend(
+                    chosen_tier, messages, max_tokens, p_win_s=p_win_s
+                )
+                return chosen_tier, content, p_tok, c_tok, r_tok, effort, False, f"retry_ok:{orig_tid}"
+            except Exception as retry_e:
+                last_exc = retry_e
+                print(f"[WARN] {orig_tid}({orig_model}) 재시도 실패 -> 스마트 폴백 체인 진입: {retry_e}")
+        else:
+            print(f"[WARN] {orig_tid}({orig_model}) 호출 실패 -> 스마트 폴백 체인 진입: {e}")
+
+    fallback_chain = build_smart_fallback_chain(chosen_tier, AUTO_TIERS)
+    orig_idx = chosen_tier.get("tier_index", 0)
+    for cand_tier in fallback_chain:
+        cand_tid = cand_tier["tier_id"]
+        cand_model = cand_tier["model"]
+        direction = "escalated" if cand_tier.get("tier_index", 0) > orig_idx else "downgraded"
+        try:
+            print(f"[FALLBACK] {orig_tid}({orig_model}) -> {cand_tid}({cand_model}) [{direction}]")
+            content, p_tok, c_tok, r_tok, effort = await invoke_model_backend(
+                cand_tier, messages, max_tokens, p_win_s=p_win_s
+            )
+            return (
+                cand_tier,
+                content,
+                p_tok,
+                c_tok,
+                r_tok,
+                effort,
+                True,
+                f"{direction}:{orig_tid}->{cand_tid}",
+            )
+        except Exception as fb_e:
+            last_exc = fb_e
+            print(f"[WARN] 폴백 후보 {cand_tid}({cand_model})도 실패: {fb_e}")
+
+    raise RuntimeError(f"모든 모델 티어 호출 및 스마트 폴백 실패: {last_exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await discover_and_build_tiers()
@@ -920,7 +1005,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="HeteroLLM Router v0.2.0 (Dynamic N-Tier Multi-Model Engine)",
+    title="HeteroLLM Router v0.3.0 (Dynamic N-Tier RBF Kernel + Smart Fallback Engine)",
     lifespan=lifespan,
 )
 
@@ -1007,14 +1092,12 @@ async def submit_feedback(fb: FeedbackRequest):
 
     METRIC_FEEDBACK.labels(satisfied="true" if fb.satisfied else "false").inc()
 
-    # [동적 N-Tier 피드백 보정] 모델이 2개든 5개든 현재 티어 인덱스를 찾아 동적으로 유지/승격
     if not AUTO_TIERS:
         await discover_and_build_tiers()
     curr_idx = next((i for i, t in enumerate(AUTO_TIERS) if t["tier_id"] == routed_tier), 0)
     curr_tier_obj = AUTO_TIERS[curr_idx]
 
     if fb.satisfied:
-        # 현재 티어 구역의 중앙값으로 라벨 안정화
         new_label_win_s = round((curr_tier_obj["tier_min_p_win"] + curr_tier_obj["tier_max_p_win"]) / 2.0, 2)
         new_ideal_tokens = max(params["min_tokens"], min(int(max(used_tokens, 64) * 1.15), params["max_tokens"]))
         action_msg = (
@@ -1029,7 +1112,6 @@ async def submit_feedback(fb: FeedbackRequest):
             new_label_win_s = prev_p_win_s
             action_msg = f"[싫어요(길이 과다)] 캐시 삭제 + 목표 토큰 감량({prev_target} -> {new_ideal_tokens})"
         else:
-            # 동적 N-Tier 승격: 현재 티어 인덱스 + 1 (최상위 티어면 상한 유지)
             next_idx = min(curr_idx + 1, len(AUTO_TIERS) - 1)
             next_tier_obj = AUTO_TIERS[next_idx]
             new_label_win_s = round((next_tier_obj["tier_min_p_win"] + next_tier_obj["tier_max_p_win"]) / 2.0, 2)
@@ -1059,7 +1141,6 @@ async def submit_feedback(fb: FeedbackRequest):
         await redis_client.rpush("routellm:d_pref_v2", json.dumps(new_record, ensure_ascii=False))
         d_pref.append(new_record)
 
-    # 실시간 피드백 반영 즉시 분류기(RBF Kernel Ridge / Linear Ridge) 재학습
     _fit_ridge_from_config(d_pref)
 
     return {
@@ -1090,7 +1171,6 @@ async def chat_completions(req: ChatRequest):
         data["router_meta"]["cache_hit"] = True
         data["router_meta"]["total_latency_ms"] = round(elapsed_sec * 1000, 2)
 
-        # 캐시 히트 시 Prometheus 메트릭 기록 (실제 비용 $0, 최상위 모델 비용 100% 절감!)
         cached_usage = data.get("usage", {})
         strong_cost_rate = AUTO_TIERS[-1]["cost_per_1m_tokens"] if AUTO_TIERS else 4.50
         saved_usd = estimate_usd_cost(
@@ -1107,10 +1187,8 @@ async def chat_completions(req: ChatRequest):
 
     METRIC_CACHE_EVENTS.labels(result="miss").inc()
 
-    # [Step 1] 쿼리 임베딩 벡터 추출 (OpenAI text-embedding-3-small + Redis 캐시)
     q_vec = await get_query_embedding(user_prompt)
 
-    # [Step 2] 학습형 Ridge 분류기 (또는 SW Ranking)로 난이도 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
     d_pref = await load_preference_dataset()
     sw_res = predict_query_difficulty_and_tokens(q_vec, d_pref)
     p_win_s = sw_res["p_win_strong"]
@@ -1124,39 +1202,41 @@ async def chat_completions(req: ChatRequest):
         target_tokens = max(params["min_tokens"], min(target_tokens, params["max_tokens"]))
         hard_limit_tokens = min(int(target_tokens * params["safety_buffer_ratio"]), params["max_tokens"])
 
-    # [Step 3] Dynamic N-Tier 모델 풀 중 최적 모델 선정
     chosen_tier, all_evals = await select_optimal_model_routellm_latency(sw_res, target_tokens)
     tier_id = chosen_tier["tier_id"]
 
-    # [Step 4] 할루시네이션을 유발하던 시스템 프롬프트 주입 없이 깔끔하게 원본 메시지 그대로 전달!
     outbound_messages = [m.model_dump() for m in req.messages]
 
-    new_q_val = await redis_client.incrbyfloat(f"queue_tokens:{tier_id}", float(target_tokens))
-    METRIC_QUEUE_TOKENS.labels(tier=tier_id, model=chosen_tier["model"]).set(max(float(new_q_val), 0.0))
+    orig_tier_id = chosen_tier["tier_id"]
+    orig_model_name = chosen_tier["model"]
+    new_q_val = await redis_client.incrbyfloat(f"queue_tokens:{orig_tier_id}", float(target_tokens))
+    METRIC_QUEUE_TOKENS.labels(tier=orig_tier_id, model=orig_model_name).set(max(float(new_q_val), 0.0))
     fallback_used = False
+    fallback_detail = "none"
     reasoning_tokens = 0
     applied_effort = "local"
     try:
         infer_start = time.perf_counter()
-        try:
-            content, prompt_tokens, completion_tokens, reasoning_tokens, applied_effort = await invoke_model_backend(
-                chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
-            )
-        except Exception as e:
-            print(f"[WARN] {chosen_tier['model']} 호출 실패 -> Tier 1 로컬 폴백 실행: {e}")
-            fallback_used = True
-            chosen_tier = AUTO_TIERS[0]
-            content, prompt_tokens, completion_tokens, reasoning_tokens, applied_effort = await invoke_model_backend(
-                chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
-            )
+        (
+            chosen_tier,
+            content,
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            applied_effort,
+            fallback_used,
+            fallback_detail,
+        ) = await invoke_with_smart_fallback(
+            chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
+        )
         infer_sec = max(time.perf_counter() - infer_start, 0.01)
         infer_ms = round(infer_sec * 1000, 2)
     finally:
-        rem_q = await redis_client.incrbyfloat(f"queue_tokens:{tier_id}", -float(target_tokens))
+        rem_q = await redis_client.incrbyfloat(f"queue_tokens:{orig_tier_id}", -float(target_tokens))
         if float(rem_q or 0) < 0:
-            await redis_client.set(f"queue_tokens:{tier_id}", 0)
+            await redis_client.set(f"queue_tokens:{orig_tier_id}", 0)
             rem_q = 0.0
-        METRIC_QUEUE_TOKENS.labels(tier=tier_id, model=chosen_tier["model"]).set(max(float(rem_q), 0.0))
+        METRIC_QUEUE_TOKENS.labels(tier=orig_tier_id, model=orig_model_name).set(max(float(rem_q), 0.0))
 
     if completion_tokens > 5 and not fallback_used:
         instant_tps = completion_tokens / infer_sec
@@ -1166,7 +1246,6 @@ async def chat_completions(req: ChatRequest):
     else:
         updated_tps = float(await redis_client.get(f"node_tps:{tier_id}") or chosen_tier["initial_tps"])
 
-    # [Prometheus 실시간 메트릭 업데이트]
     total_elapsed_sec = max(time.perf_counter() - total_start, 0.001)
     actual_tier_id = chosen_tier["tier_id"]
     actual_model_name = chosen_tier["model"]
@@ -1230,12 +1309,14 @@ async def chat_completions(req: ChatRequest):
             "baseline_strong_cost_usd": round(baseline_cost_usd, 6),
             "cost_saved_usd": round(saved_cost_usd, 6),
             "fallback_triggered": fallback_used,
+            "fallback_detail": fallback_detail,
             "candidate_evaluations": [
                 {
                     "tier_id": ev["tier_id"],
                     "provider": ev["provider"],
                     "model": ev["model"],
                     "tier_zone": ev["tier_zone"],
+                    "zone_bonus": ev["zone_bonus"],
                     "qualified": ev["qualified"],
                     "p_win_m": ev["p_win_m"],
                     "est_latency_sec": ev["est_latency_sec"],
@@ -1289,7 +1370,7 @@ async def feedback_banner_demo_ui():
   </style>
 </head>
 <body>
-  <h2>HeteroLLM Dynamic N-Tier Router Engine (v0.2.0)</h2>
+  <h2>HeteroLLM Dynamic N-Tier Router Engine (v0.3.0)</h2>
   <div class="card">
     <textarea id="prompt" placeholder="질문을 입력하세요">클라우드 컴퓨팅과 온프레미스 서버의 차이점을 설명해줘</textarea>
     <button class="btn-primary" onclick="sendChat()">질문 보내기 (Dynamic N-Tier 자동 라우팅)</button>

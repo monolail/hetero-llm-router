@@ -1,8 +1,8 @@
-# HeteroLLM Router v0.2.0 — Routing Calculation Pipeline & Architecture Guide
+# HeteroLLM Router v0.3.0 — Routing Calculation Pipeline & Architecture Guide
 
 **English** | [한국어](./README.ko.md)
 
-This document details the end-to-end mathematical and algorithmic pipeline of `HeteroLLM Router (v0.2.0)`—from query embedding and difficulty/token prediction to dynamic N-Tier utility scoring, guarded inference, and online feedback retraining—along with key upgrades introduced over `v0.1.7`.
+This document details the complete mathematical and algorithmic pipeline of `HeteroLLM Router (v0.3.0)`—from semantic embedding extraction and non-linear RBF Kernel Ridge scoring to Dynamic N-Tier Soft-Zone utility optimization, quality-preserving Smart Fallback, real-model local self-calibration, and online feedback retraining.
 
 ---
 
@@ -10,25 +10,25 @@ This document details the end-to-end mathematical and algorithmic pipeline of `H
 
 ```mermaid
 flowchart TD
-    S0["Step 0: One-Time Startup Setup<br/>Dynamic N-Tier Auto-Zoning + Closed-Form Ridge Training"]
-    Q["Incoming User Query<br/>POST /v1/chat/completions"]
-    C{"Step 1: Redis Exact Cache<br/>SHA-256 Lookup"}
-    HIT["Return Cached Response<br/>0 USD Cost / Single-Digit ms Latency"]
-    EMB["Step 2: 256-Dim Semantic Embedding<br/>text-embedding-3-small + 7-Day Redis Cache"]
-    RIDGE["Step 3: Closed-Form Ridge Prediction<br/>Predict P(win_strong | q) & Target Tokens"]
+    S0["Step 0: Startup Setup - Dynamic N-Tier Auto-Zoning + RBF Kernel Ridge Fit"]
+    Q["Incoming User Query - POST /v1/chat/completions"]
+    C{"Step 1: Redis Exact Cache - SHA-256 Lookup"}
+    HIT["Return Cached Response - 0 USD Cost"]
+    EMB["Step 2: 256-Dim Semantic Embedding - text-embedding-3-small + 7-Day Cache"]
+    KRR["Step 3: RBF Kernel Ridge Prediction - P(win_strong | q) & Target Tokens"]
     BLEND{"Nearest D_pref Similarity >= 0.90?"}
-    BL["High-Similarity Feedback Blend<br/>(55%~75% Weight on Feedback Reference)"]
-    UTIL["Step 4: Dynamic N-Tier Candidate Evaluation<br/>Qualification + Latency + Cost Utility U(m, q)"]
-    INFER["Step 5: Guarded Model Inference<br/>Queue Tracking + Reasoning Buffer (>=2048) + Fallback"]
-    POST["Step 6: Telemetry & Online Learning<br/>TPS EMA + Prometheus Metrics + Instant Ridge Refit on Feedback"]
+    BL["High-Similarity Feedback Blend - 55% to 75% Reference Weight"]
+    UTIL["Step 4: Dynamic N-Tier Utility U(m, q) - Soft Zone Margin + Queue Overflow"]
+    INFER["Step 5: Guarded Inference + Smart Fallback - Retry, Upward Escalation, Local Survival"]
+    POST["Step 6: Telemetry & Online Retraining - TPS EMA, Prometheus, Instant Classifier Refit"]
 
-    S0 -.-> RIDGE
+    S0 -.-> KRR
     S0 -.-> UTIL
     Q --> C
     C -- "Hit" --> HIT
     C -- "Miss" --> EMB
-    EMB --> RIDGE
-    RIDGE --> BLEND
+    EMB --> KRR
+    KRR --> BLEND
     BLEND -- "Yes" --> BL
     BLEND -- "No" --> UTIL
     BL --> UTIL
@@ -42,122 +42,121 @@ flowchart TD
 
 ### Step 0. One-Time Startup Initialization
 
-#### 2.1 Dynamic N-Tier Auto-Zoning `[Improved in v0.2.0]`
-* **Previous (`v0.1.7`):** Hardcoded 3-tier structure with manual zone boundaries (`0.00~0.30`, `0.30~0.65`, `0.65~1.00`) in `config.yaml`.
-* **Improved (`v0.2.0`):** Supports any number of models (`1` to `N`) listed in `config.yaml`. On startup, models are automatically sorted by `(params_b, cost_per_1m_tokens)` and assigned difficulty zones using a logarithmic physical capability ceiling:
+#### 2.1 Dynamic N-Tier Auto-Zoning (`v0.2.0+`)
+Any number of models (`1` to `N`) registered in `config.yaml` are sorted ascending by `(params_b, cost_per_1m_tokens)` and automatically assigned non-overlapping difficulty zones via a logarithmic physical capability ceiling:
 
 $$\text{ceiling}(p) = \text{clamp}\!\left(\frac{\ln(1 + p)}{\ln(1 + 100)},\; 0.08,\; 0.95\right)$$
 
-* The strongest tier always extends to `1.00`, while lower tiers are bounded by their physical capability ceiling while preserving minimum headroom for upper tiers.
-* Example with the default 3-model pool:
-  * `tier_1` (`qwen2.5:0.5b`, `0.5B`): `0.00 ~ 0.09` (protects the ultra-small local model for trivial greetings and short lookups only)
+* The strongest tier always extends to `1.00`, while lower tiers respect both their physical ceiling and minimum headroom for upper tiers.
+* Default 3-tier reference pool:
+  * `tier_1` (`qwen2.5:0.5b`, `0.5B`): `0.00 ~ 0.09` (ultra-simple edge tier & offline survival fallback)
   * `tier_2` (`gpt-6-luna`, `12.0B`): `0.09 ~ 0.56` (general explanations, translation, intermediate reasoning)
   * `tier_3` (`gpt-6.2-sol`, `250.0B`): `0.56 ~ 1.00` (complex coding, architecture, deep reasoning)
-* Each model's relative `capability_score` is mapped onto `[0.25, 0.95]` on a log-parameter scale:
+* Relative model capability score `capability_score` is mapped onto `[0.25, 0.95]` in log-parameter space:
 
 $$\text{capability}_m = 0.25 + 0.70 \times \frac{\ln(1 + p_m) - \ln(1 + p_{\min})}{\ln(1 + p_{\max}) - \ln(1 + p_{\min})}$$
 
-#### 2.2 Closed-Form L2 Ridge Training & In-Memory Caching `[Improved in v0.2.0]`
-* **Previous (`v0.1.7`):** No trained classifier; every incoming request fetched and parsed the full `D_pref` JSON list from Redis.
-* **Improved (`v0.2.0`):** At startup, `data/d_pref_train.json` (360 augmented preference samples, 256-dim embeddings) is cached in memory (`D_PREF_CACHE`) and used to fit two closed-form L2 Ridge regression heads simultaneously:
-  * Objective (with L2 regularization $\lambda = 0.45$ on mean-centered $X_c, y_c$):
-    $$\min_w \|X_c w - y_c\|_2^2 + \lambda \|w\|_2^2$$
-  * **Difficulty Head (`w_score`, `b_score`):** target $y_{\text{score}} = \text{label\_win\_s}$
-  * **Token-Length Head (`w_tokens`, `b_tokens`):** target $y_{\text{tok}} = \ln(1 + \text{ideal\_tokens})$
-  * Automatically selects the **Primal** form ($(X_c^\top X_c + \lambda I_D)^{-1}$) when $D \le N$ or the **Dual** form ($(X_c X_c^\top + \lambda I_N)^{-1}$) when $N < D$.
-  * Uses `numpy` BLAS acceleration when available and falls back seamlessly to a built-in pure-Python Cholesky solver (`A = L L^T`) with machine-precision parity (`~1e-16` difference) and zero mandatory numerical dependencies.
+#### 2.2 Non-Linear RBF Kernel Ridge Training (`v0.2.1+`) & In-Memory Cache
+On startup (and on `POST /v1/models/refresh`, which also live-reloads `config.yaml`), `data/d_pref_train.json` (~1,124 records: 1,004 multilingual Arena records + local self-calibration records) is loaded into `D_PREF_CACHE` and used to fit two closed-form RBF Kernel Ridge heads simultaneously:
+
+* Gaussian RBF kernel on L2-normalized 256-dim embeddings ($\|x_i\|_2 = 1$):
+  $$K(x_i, x_j) = \exp\!\left(-\gamma \cdot \|x_i - x_j\|_2^2\right) = \exp\!\left(-\gamma \cdot 2(1 - x_i^\top x_j)\right)$$
+* Exact unpenalized-bias closed-form solution via Schur Complement on symmetric positive-definite $A = K + \lambda I_N$:
+  $$A u_y = y, \qquad A u_1 = \mathbf{1}, \qquad b = \frac{\mathbf{1}^\top u_y}{\mathbf{1}^\top u_1}, \qquad \alpha = u_y - b u_1$$
+* Two targets trained in one matrix solve:
+  1. Difficulty head (`alpha_score`, `b_score`): $y_{\text{score}} = \text{label\_win\_s}$
+  2. Token-length head (`alpha_tokens`, `b_tokens`): $y_{\text{tok}} = \ln(1 + \text{ideal\_tokens})$
+* Default hyperparameters: `rbf_gamma = 0.50`, `kernel_lambda = 0.25` (`~82ms` fit, `~0.13ms` per-query inference with `numpy`).
+* Supports 1-line mode switching in `config.yaml` (`"kernel_ridge"` | `"ridge"` | `"sw_ranking"`) for ablation experiments, with automatic fallback to linear Ridge if `numpy` is absent on large datasets (`N > 400`).
+
+#### 2.3 Target Local Model Self-Calibration (`scripts/calibrate_local_tier.py`, `v0.3.0`)
+Open-source preference benchmarks (`routellm/gpt4_dataset`) lack short elementary queries (`< 15` chars) and reflect 46B-class reference labels rather than sub-1B edge models. To close this domain gap without hardcoding rules in `main.py`, `scripts/calibrate_local_tier.py`:
+1. Generates multilingual elementary candidates across 4 categories (symbolic arithmetic, verbal arithmetic, elementary word problems, greetings/basic facts).
+2. Runs every candidate directly on the configured lowest local tier (`qwen2.5:0.5b` via Ollama).
+3. Strictly grades actual outputs: empirically passed queries receive `label_win_s = 0.02` (`tier_1`), failed queries receive `label_win_s = 0.35` (`tier_2`), and merges them idempotently into `data/d_pref_train.json`.
 
 ---
 
 ### Step 1. Redis Exact Cache Lookup
-* The incoming prompt is lowercased, whitespace-normalized, and hashed with SHA-256 (`cache:{hash}:{token_mode}`).
-* **Cache Hit:** Returns immediately without calling any LLM (`0 USD` cost, single-digit millisecond latency).
-* **Cache Miss:** Proceeds to Step 2.
+Lowercases and whitespace-normalizes the incoming prompt, hashes it via SHA-256 (`cache:{hash}:{token_mode}`), and returns immediately on hit (`0 USD` cost, single-digit ms latency).
 
 ---
 
-### Step 2. Query Embedding Extraction
-* Calls OpenAI `text-embedding-3-small` (`dimensions = 256`) to extract the semantic vector $q \in \mathbb{R}^{256}$.
-* Embeddings are cached in Redis for 7 days to eliminate redundant embedding API calls (with local hash-based fallback if the API is unreachable).
+### Step 2. 256-Dim Query Embedding Extraction
+Extracts semantic vector $q \in \mathbb{R}^{256}$ via OpenAI `text-embedding-3-small` with 7-day Redis embedding caching (local hash fallback if API is unreachable).
 
 ---
 
-### Step 3. Difficulty Score & Target Token Prediction `[Core Upgrade in v0.2.0]`
-* **Previous (`v0.1.7`, SW Ranking):** Computed a similarity-weighted average over only the `Top-4` nearest neighbors in `D_pref`. Because predictions depended heavily on 1–2 noisy neighbors, equivalent English and Korean prompts frequently routed to different tiers (`23.3%` cross-language consistency; `6` high-difficulty `tier_3` queries misrouted to `tier_1`).
-* **Improved (`v0.2.0`, Closed-Form Ridge + Feedback Blend):**
-  1. Predicts query difficulty and expected output length via single dot products against L2-normalized $\hat{q}$:
-     $$P_{\text{ridge}} = w_{\text{score}}^\top \hat{q} + b_{\text{score}}, \qquad \hat{L}_{\text{ridge}} = \exp\!\left(w_{\text{tokens}}^\top \hat{q} + b_{\text{tokens}}\right) - 1$$
-  2. **High-Similarity Feedback Blend:** If a near-identical reference exists in `D_pref` with cosine similarity $\ge 0.90$ (for example, a query just corrected via `/ui`), blends the nearest reference label with the Ridge prediction using $\alpha = \min(0.75,\; 0.55 + 2.0 \cdot (\text{sim} - 0.90))$:
-     $$P(\text{win}_{\text{strong}} \mid q) = \alpha \cdot y_{\text{nearest}} + (1 - \alpha) \cdot P_{\text{ridge}}$$
-  3. Clamps $P(\text{win}_{\text{strong}} \mid q)$ to `[0.001, 0.999]` and `target_tokens` to `[min_tokens(64), max_tokens(2048)]`, then computes `hard_limit_tokens = target_tokens * safety_buffer_ratio` (`1.25`).
+### Step 3. Difficulty Score & Target Token Prediction
+1. Computes cosine similarities against all cached normalized training vectors $\hat{X}$ in one matrix-vector product, evaluates the RBF kernel vector $k(q)$, and predicts:
+   $$P_{\text{krr}} = k(q)^\top \alpha_{\text{score}} + b_{\text{score}}, \qquad \hat{L}_{\text{krr}} = \exp\!\left(k(q)^\top \alpha_{\text{tokens}} + b_{\text{tokens}}\right) - 1$$
+2. **High-Similarity Feedback Blend:** If the nearest `D_pref` vector has cosine similarity $\ge 0.90$, blends the nearest label with weight $\alpha_{\text{fb}} = \min(0.75,\; 0.55 + 2.0(\text{sim} - 0.90))$ so live `/ui` feedback takes immediate effect.
+3. Clamps $P(\text{win}_{\text{strong}} \mid q) \in [0.001, 0.999]$ and `target_tokens` $\in [64, 2048]$, then sets `hard_limit_tokens = target_tokens * 1.25`.
 
 ---
 
-### Step 4. Candidate Utility Scoring $U(m, q)$ & Model Selection
-For every registered model $m \in \{1, \dots, N\}$, the router reads real-time Redis telemetry (`queue_tokens`, measured `measured_tps`) and computes four quantities:
+### Step 4. Soft-Zone Utility Scoring $U(m, q)$ & Dynamic Overflow (`v0.3.0`)
+For each registered model $m \in \{1, \dots, N\}$, the router reads real-time Redis `queue_tokens` and measured `measured_tps`:
 
-1. **Qualification Check (`qualified`):** Checks whether $P(\text{win}_{\text{strong}} \mid q) \le \text{tier\_max}_m$.
-   * Disqualified models receive a `-100.0` penalty so underpowered tiers cannot be selected for difficult queries.
-2. **Model Win Probability (`p_win_m`):** Estimates the probability that model $m$ satisfactorily handles the query:
+1. **Qualification Check:** $P(\text{win}_{\text{strong}} \mid q) \le \text{tier\_max}_m$. Disqualified models receive `-100.0` penalty.
+2. **Model Win Probability:**
    $$P(\text{win}_m \mid q) = \frac{1}{1 + \exp\!\left(-6.0 \cdot \left(\text{capability}_m - P(\text{win}_{\text{strong}} \mid q)\right)\right)}$$
-3. **Estimated Latency (`est_latency_sec`):** Combines current in-flight queued tokens and the incoming request's target tokens:
-   $$\text{est\_latency}_m = \frac{\text{queued\_tokens}_m + \text{target\_tokens}}{\max(\text{measured\_tps}_m,\; 1.0)}$$
-4. **Estimated Cost (`est_cost`):** Scales model unit price (USD per 1M tokens) by predicted output length:
-   $$\text{est\_cost}_m = \frac{\text{cost\_per\_1M}_m \times \text{target\_tokens}}{1000.0}$$
-
-Qualified models are ranked by the composite utility function $U(m, q)$, and the **highest-scoring model** is selected:
-
-$$U(m, q) = \text{zone\_bonus}_m + P(\text{win}_m \mid q) - \lambda_{\text{lat}} \cdot \text{est\_latency}_m - \lambda_{\text{cost}} \cdot \text{est\_cost}_m$$
-
-* `zone_bonus_m`: `+1.0` when $P(\text{win}_{\text{strong}} \mid q)$ falls inside `[tier_min, tier_max]`, or `+0.2` when an upper tier absorbs a lower-zone query.
-* Default weights: $\lambda_{\text{lat}} = 0.020$, $\lambda_{\text{cost}} = 0.060$.
-
----
-
-### Step 5. Guarded Inference & Reasoning Token Buffer `[Improved in v0.2.0]`
-* Increments Redis `queue_tokens:{tier_id}` by `target_tokens` and dispatches the request to Ollama (local) or OpenAI-compatible APIs.
-* Dynamically scales `reasoning_effort` (`low` / `medium`) for OpenAI reasoning models based on $P(\text{win}_{\text{strong}} \mid q)$.
-* **Reasoning Token Starvation Fix (`v0.2.0`):**
-  * **Previous:** Mid-tier `gpt-6-luna` used a `1024`-token minimum cap, causing internal `reasoning_tokens` to exhaust the budget and trigger `4096`-token retries (inflating P95 latency to `21.93s`).
-  * **Improved:** Raised the non-strongest reasoning model cap to `max(hard_limit_tokens * 3, 2048)` across all tiers generically, preventing premature reasoning exhaustion.
-* Retains an automatic single-retry guardrail (`max(cap * 2, 4096)`) if an empty response (`content == ""`, `finish_reason == "length"`) still occurs, plus automatic fallback to `tier_1` if an external API call fails.
+3. **Estimated Latency & Cost:**
+   $$\text{est\_latency}_m = \frac{\text{queued\_tokens}_m + \text{target\_tokens}}{\max(\text{measured\_tps}_m,\; 1.0)}, \qquad \text{est\_cost}_m = \frac{\text{cost\_per\_1M}_m \times \text{target\_tokens}}{1000.0}$$
+4. **Proportional Soft Zone Margin Bonus (`v0.3.0`):**
+   For non-strongest tiers inside `[tier_min, tier_max]`, defines an effective upper margin proportional to zone width:
+   $$m_{\text{eff}} = \min\!\left(\text{zone\_soft\_margin},\; 0.15 \cdot (\text{tier\_max} - \text{tier\_min})\right)$$
+   When $\text{tier\_max} - P_{\text{win\_s}} < m_{\text{eff}}$, `zone_bonus` decays linearly from `zone_match_bonus` (`0.75`) down to `zone_overflow_bonus` (`0.20`):
+   $$\text{zone\_bonus}_m = 0.20 + (0.75 - 0.20) \cdot \frac{\text{tier\_max}_m - P_{\text{win\_s}}}{m_{\text{eff}}}$$
+5. **Composite Utility:**
+   $$U(m, q) = \text{zone\_bonus}_m + P(\text{win}_m \mid q) - \lambda_{\text{lat}} \cdot \text{est\_latency}_m - \lambda_{\text{cost}} \cdot \text{est\_cost}_m$$
+   With $\lambda_{\text{lat}} = 0.035$ and $\lambda_{\text{cost}} = 0.060$, borderline high-difficulty prompts escalate smoothly to upper tiers and burst queues dynamically overflow to idle stronger models.
 
 ---
 
-### Step 6. Post-Inference Telemetry & Online Retraining `[Improved in v0.2.0]`
-* **Telemetry & State Update:**
-  * Decrements `queue_tokens` upon completion.
-  * Updates real-time node throughput via exponential moving average: `updated_tps = 0.7 * old_tps + 0.3 * instant_tps`.
-  * Exports request counts, latency histograms, token breakdowns (prompt / visible completion / reasoning), and USD savings to Prometheus `/metrics`, and caches non-empty responses in Redis.
-* **Real-Time Feedback Retraining (`POST /v1/feedback`):**
-  * **Previous (`v0.1.7`):** Relied on a hardcoded 3-tier escalation dictionary (`tier_1 -> tier_2 -> tier_3`) and only updated Redis records.
-  * **Improved (`v0.2.0`):** Dynamically escalates via `next_idx = min(curr_idx + 1, len(AUTO_TIERS) - 1)` for any N-Tier configuration and **immediately refits the full Ridge classifier in memory (tens of milliseconds)** so feedback generalizes across semantically related queries right away.
+### Step 5. Guarded Inference & Quality-Preserving Smart Fallback (`v0.3.0`)
+1. **Reasoning Token Buffer:** Non-strongest reasoning models use `max(hard_limit_tokens * 3, 2048)` with `reasoning_effort="low"`, eliminating `1024`-token reasoning starvation retries; empty `finish_reason="length"` responses trigger a single `max(cap * 2, 4096)` guardrail retry.
+2. **Dynamic N-Tier Smart Fallback (`invoke_with_smart_fallback`):**
+   * On transient errors (`408`, `429`, `500`, `502`, `503`, `504`, timeout, connection reset): waits `0.8s` and retries the **same tier once** to preserve cost and quality.
+   * If retry fails (or non-transient error): traverses `upward + reversed(downward)`—**escalating to the closest stronger tier first** to protect answer quality, and downgrading to lower/local tiers (`tier_1`) only if all stronger API tiers fail.
 
 ---
 
-## 3. Summary of Upgrades (`v0.1.7` vs `v0.2.0`)
-
-| Component | `v0.1.7` (Baseline Prototype) | `v0.2.0` (Upgraded Architecture) | Impact |
-| :--- | :--- | :--- | :--- |
-| Tier Pool | Fixed 3 tiers + manual zone thresholds | Fully dynamic N-Tier + `params_b` auto-zoning | Zero code changes for 1–N models; shields ultra-small (`0.5B`) tiers from hard prompts |
-| Difficulty & Token Scoring | `Top-4` cosine similarity average (`SW Ranking`) | Full-dataset Closed-Form L2 Ridge + high-similarity feedback blend | Reduces neighbor noise, improves cross-language consistency and tier accuracy |
-| Preference Dataset Access | Redis `lrange` + JSON parsing per request | In-memory `D_PREF_CACHE` synced on refresh/feedback | Eliminates per-request Redis deserialization overhead |
-| Mid-Tier Reasoning Cap | Hardcoded `tier_2` cap at `1024` tokens | Generalized non-strongest reasoning cap at `>= 2048` | Eliminates `reasoning_tokens=1024` retry latency spikes |
-| Online Feedback Loop | Fixed 3-tier escalation table; record append only | Dynamic N-Tier escalation + instant Ridge retraining | Generalizes user corrections beyond exact-match prompts |
+### Step 6. Post-Inference Telemetry & Online Feedback Retraining
+* Decrements original tier's `queue_tokens`, updates `measured_tps` via EMA (`0.7 * old + 0.3 * instant`), exports Prometheus `/metrics`, and caches non-empty responses in Redis.
+* On `POST /v1/feedback`, updates `D_pref` via Dynamic N-Tier escalation (`min(curr_idx + 1, N - 1)`) and **immediately refits the full RBF Kernel Ridge classifier in memory**.
 
 ---
 
-## 4. Key Hyperparameters (`config.yaml`)
+## 3. Version Evolution Benchmark (`v0.1.7` to `v0.3.0`)
+
+Measured on the identical 90-query multilingual test set (`en_original` 30 + `ko_clean` 30 + `ko_noisy` 30, concurrency 5, cache bypassed) against standalone `gpt-6.2-sol` baseline:
+
+| Version & Key Upgrade | Avg Quality (10) | Pass Rate (>=7) | API Cost Saving | Avg Latency (vs Baseline) | P95 Latency | Cross-Lang Consistency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0.1.7` (Top-4 SW Ranking, 360) | `8.02` | — | `-73.6%` | `6.69s` (`+14.6%`) | `21.59s` | `23.3%` |
+| `v0.2.0` (Linear Ridge, 1,004) | `8.40` | `85.6%` | `-75.2%` | `6.54s` (`-22.3%`) | `16.55s` | `50.0%` |
+| `v0.2.1` (RBF Kernel + Smart Fallback) | `8.52+` | `87.8%` | **`-81.4%`** | `5.57s` (`-23.0%`) | **`13.92s`** | **`70.0%`** |
+| **`v0.3.0`** (+ Soft Zone, Overflow & Self-Calibration) | **`8.97`** | **`94.4%`** | **`-71.0%`** | **`5.35s` (`-25.2%`)** | **`19.43s` (`-17.3%`)** | `56.7%` (dynamic overflow) |
+
+---
+
+## 4. Configuration Reference (`config.yaml`)
 
 ```yaml
 routellm_params:
-  scoring_mode: "ridge"      # "ridge" (trained Ridge) | "sw_ranking" (legacy Top-K ablation)
-  ridge_lambda: 0.45         # L2 regularization strength (recommended: 0.3~0.6)
-  gamma: 15.0                # Similarity weighting base (sw_ranking mode only)
-  top_k_neighbors: 4         # Neighbor count (sw_ranking mode only)
-  lambda_latency: 0.020      # Estimated latency (seconds) penalty weight
-  lambda_cost: 0.060         # Estimated cost penalty weight
-  safety_buffer_ratio: 1.25  # Safety multiplier applied to predicted target tokens
-  min_tokens: 64             # Minimum target token budget
-  max_tokens: 2048           # Maximum target token budget
+  scoring_mode: "kernel_ridge"  # "kernel_ridge" | "ridge" | "sw_ranking"
+  rbf_gamma: 0.50               # RBF kernel bandwidth gamma
+  kernel_lambda: 0.25           # L2 regularization for RBF Kernel Ridge
+  ridge_lambda: 0.45            # L2 regularization for Linear Ridge
+  gamma: 15.0                   # Similarity base (sw_ranking only)
+  top_k_neighbors: 4            # Neighbor count (sw_ranking only)
+  zone_match_bonus: 0.75        # In-zone utility bonus
+  zone_overflow_bonus: 0.20     # Upper-tier overflow bonus
+  zone_soft_margin: 0.05        # Upper-boundary soft decay margin (capped at 15% of zone width)
+  lambda_latency: 0.035         # Latency penalty weight (seconds)
+  lambda_cost: 0.060            # Cost penalty weight
+  safety_buffer_ratio: 1.25     # Hard token limit multiplier
+  min_tokens: 64                # Minimum target tokens
+  max_tokens: 2048              # Maximum target tokens
 ```

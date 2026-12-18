@@ -1,138 +1,178 @@
-# HeteroLLM Router
+# HeteroLLM Router (v0.3.0)
 
-<p align="center">
-  <a href="README.md">English</a> | <strong>한국어</strong>
-</p>
+[English](./README.md) | **한국어**
 
-RouteLLM(arXiv:2406.18665) 기반 선호도 점수 산출 공식에 실시간 지연 시간(Latency), 동적 추론 강도(`reasoning_effort`), 토큰 예산 제어, Redis 캐싱을 결합한 다중 티어(Multi-Tier) LLM 라우팅 미들웨어 프로토타입입니다.
+**Dynamic N-Tier Multi-Model LLM Routing Middleware**
 
-독립된 최종 서비스가 아니라, 기존 AI 애플리케이션(OpenAI SDK 호환)의 앞단에 사이드카 프록시 형태로 연결되어 모든 요청을 고비용 단일 모델로 보내는 비효율을 줄이고 API 비용과 병목을 최적화하는 것을 목표로 합니다.
+들어오는 사용자 질의의 난이도와 적정 출력 토큰 수를 밀리초(ms) 단위로 예측하고, 등록된 이기종(Local Edge + Cloud API) LLM 풀의 파라미터 체급·단가·실시간 대기열(`Redis Queue`)·실측 속도(`TPS`)를 종합해 최적의 모델로 자동 라우팅하는 OpenAI 호환 프록시 미들웨어입니다.
 
-## Monitoring Dashboard
+* 상세 계산 파이프라인 및 수식 문서: [English Guide](./docs/README.md) | [한국어 가이드](./docs/README.ko.md)
 
-![Grafana Dashboard](results/grafana_dashboard.png)
+---
 
-## Architecture
+## 1. 주요 특징
+
+* **완전 동적 N-Tier 자동화 (`Dynamic N-Tier Auto-Zoning`):** `config.yaml`에 1개부터 N개까지 임의의 모델(Ollama, OpenAI 호환 API 등)을 등록하면 파라미터 규모(`params_b`)와 단가 순으로 자동 정렬하고, 물리적 체급 상한식을 통해 담당 구역(Zone)을 자동 산출합니다.
+* **비선형 RBF Kernel Ridge 분류기 (`scoring_mode: "kernel_ridge"`):** `routellm/gpt4_dataset` 기반 다국어·노이즈 증강 데이터(1,004건)와 타깃 로컬 모델 자가 캘리브레이션 데이터를 결합해 256차원 의미 임베딩 공간에서 난이도 승률과 목표 토큰 수를 폐형식(Closed-Form, `numpy` 기준 추론 약 `0.13ms`)으로 예측합니다.
+* **Soft Zone Margin & 실시간 과부하 분산 (`U(m, q)`):** 티어 상한선 직전 구간에서 보너스를 비례 감쇠(`eff_margin`)시켜 경계선 고난도 질의를 자연스럽게 승격하고, 동시 트래픽 폭주 시 실시간 대기열(`queue_tokens`)과 실측 `TPS`를 반영해 유휴 상위 티어로 부하를 분산합니다.
+* **품질 보존형 스마트 폴백 (`Smart Fallback`):** 외부 API 일시 오류(`503`/`429`/타임아웃) 감지 시 동일 티어 1회 짧은 재시도 후 상위 티어로 우선 우회하여 품질을 보호하고, 모든 외부 API 장애 시에만 최후의 안전망으로 로컬 티어(`tier_1`)에 폴백합니다.
+* **추론 모델 토큰 버퍼 가드레일:** GPT-5/6 계열 추론 모델의 내부 사고 토큰(`reasoning_tokens`) 고갈로 인한 빈 응답을 방지하기 위해 비최상위 추론 모델 최소 상한(`>= 2048`)과 자동 재시도 복구 로직을 내장했습니다.
+* **실시간 관제 및 온라인 피드백 학습:** Prometheus(`/metrics`) + Grafana 대시보드로 비용 절감률·P95 지연·토큰 분해·대기열을 실시간 시각화하며, `/ui` 및 `/v1/feedback`을 통해 사용자 피드백 수신 즉시 분류기 가중치를 재학습합니다.
+
+---
+
+## 2. 시스템 아키텍처
 
 ```mermaid
 flowchart LR
-    Client["Client Service (OpenAI SDK)"] --> GW["LLM Router Gateway (FastAPI)"]
-    GW --> Cache{"Redis Cache"}
-    Cache -->|Hit| Fast["Instant Response (0 USD)"]
-    Cache -->|Miss| Score["RouteLLM Eq.9-12 + Latency & Token Engine"]
-    Score --> T1["Tier 1: Local Edge (qwen2.5:0.5b)"]
-    Score --> T2["Tier 2: Cloud Light (gpt-6-luna)"]
-    Score --> T3["Tier 3: Cloud Strong (gpt-6.2-sol)"]
-    GW --> Prom["Prometheus /metrics"] --> Graf["Grafana Dashboard"]
+    Client["Client App / Web UI"] --> API["HeteroLLM Router (FastAPI :8000)"]
+    API --> Cache{"Redis Exact Cache"}
+    Cache -- "Hit" --> Client
+    Cache -- "Miss" --> Emb["Embedding (256-dim)"]
+    Emb --> KRR["RBF Kernel Ridge Classifier"]
+    KRR --> Util["Dynamic N-Tier Utility U(m, q)"]
+    Util --> T1["tier_1: Local Ollama (qwen2.5:0.5b)"]
+    Util --> T2["tier_2: Mid API (gpt-6-luna)"]
+    Util --> T3["tier_3: Strong API (gpt-6.2-sol)"]
+    T1 --> Metrics["Prometheus /metrics + Grafana"]
+    T2 --> Metrics
+    T3 --> Metrics
 ```
 
-### 핵심 동작 방식
-1. **임베딩 및 선호도 기반 난이도 산출:** 입력 쿼리를 `text-embedding-3-small` 벡터로 변환한 뒤, `routellm/gpt4_dataset` 기반 한국어/노이즈 증강 기준 데이터(`data/d_pref_train.json`, 360건)와의 코사인 유사도 가중치로 강한 모델 필요 확률 `P(win_strong | q)`와 목표 토큰 수를 계산합니다.
-2. **다중 티어 자격 심사 및 라우팅:** 티어별 담당 난이도 구역(Zone)으로 하위 모델 오배정을 차단하고, 품질 승률, 노드별 실측 속도(TPS) 기반 예상 지연 시간, 토큰 비용을 종합해 최적 모델을 선택합니다.
-3. **추론 토큰 고갈 방지 및 온라인 피드백:** GPT-6 계열 추론 모델의 내부 사고 토큰(`reasoning_tokens`)으로 인한 빈 응답을 자동 복구하며, `/ui` 피드백 배너를 통해 선호도 데이터셋(`D_pref`)을 실시간 보정합니다.
+---
 
-## Benchmark Results (Prototype v0.5)
+## 3. 실험 결과 및 버전별 성능 진화
 
-### 1. API 비용 절감 비교 (90건 멀티언어 테스트셋, 동시성 5, 캐시 미적용)
+동일한 90문항 다국어 테스트셋(영어 원문 30 + 표준 한국어 30 + 노이즈·오타 한국어 30, 동시 5요청, 캐시 미사용)에서 단일 최상위 모델(`gpt-6.2-sol` 단독, Baseline) 대비 성능을 측정했습니다. 답변 품질은 `gpt-6.2-sol` 심판 모델(LLM-as-a-Judge, 1~10점)으로 평가했습니다.
+
+### 3.1 버전별 진화 비교표
+
+| 버전 및 핵심 개선 | 평균 품질 (10점) | 통과율 (7점 이상) | API 비용 절감률 | 평균 지연 (Baseline 대비) | P95 지연 (Baseline 대비) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `v0.1.7` (Top-4 SW Ranking, 360건) | `8.02` | — | `-73.6%` | `6.69s` (`+14.6%` 느림) | `21.59s` (`+11.1%` 느림) |
+| `v0.2.0` (선형 Ridge, 1,004건) | `8.40` | `85.6%` | `-75.2%` | `6.54s` (`-22.3%`) | `16.55s` (`-46.0%`) |
+| `v0.2.1` (RBF 커널 + 스마트 폴백) | `8.52+` | `87.8%` | **`-81.4%`** | `5.57s` (`-23.0%`) | **`13.92s` (`-46.4%`)** |
+| **`v0.3.0`** (+ Soft Zone, Overflow & 자가 캘리브레이션) | **`8.97`** | **`94.4%`** | **`-71.0%`** | **`5.35s` (`-25.2%`)** | **`19.43s` (`-17.3%`)** |
+
+* **`v0.3.0` 언어별 답변 품질:** 영어 원문 `9.20 / 10`, 노이즈 한국어 `9.00 / 10`, 표준 한국어 `8.70 / 10` (전체 90문항 중 8점 이상 `83건 = 92.2%`, 9~10점 `70건 = 77.8%`, 1~3점 `0건`).
+* **`v0.3.0` 티어별 성능:** `tier_2` (`53건`) 평균 `8.57 / 10` · `5.99s` (`0.00724 USD`), `tier_3` (`37건`) 평균 `9.54 / 10` · `4.44s` (`0.03791 USD`), 전체 중앙값 지연 `3.24s`, `Exp tier_3` 적중률 `20/30`.
+* **운영 프로파일 선택 가능:** `config.yaml`의 `zone_soft_margin`과 `lambda_latency` 조정만으로 **비용 극대화 모드(`-81.4%` 절감)** 와 **품질·속도 극대화 모드(`8.97/10`, `-71.0%` 절감, `-25.2%` 지연 단축)** 를 코드 수정 없이 전환할 수 있습니다.
+
+### 3.2 비용 및 품질 비교 차트
 
 ```mermaid
 xychart-beta
-    title "90-Query Total API Cost Comparison (USD)"
-    x-axis ["Baseline (gpt-6.2-sol)", "3-Tier Router (No Cache)", "3-Tier Router (+25% Cache)"]
-    y-axis "Total Cost (USD)" 0 --> 0.18
-    bar [0.1567, 0.0414, 0.0379]
+    title "90-Query API Cost Comparison (USD)"
+    x-axis ["Baseline (Sol)", "v0.1.7 (Top-4)", "v0.2.0 (Ridge)", "v0.2.1 (RBF)", "v0.3.0 (Final)"]
+    y-axis "Total Cost (USD)" 0 --> 0.17
+    bar [0.1555, 0.0414, 0.0384, 0.0290, 0.0451]
 ```
 
-| 구분 | 처리 건수 (빈 응답) | 총 API 비용 (USD) | 비용 절감률 | 평균 지연 시간 | 평균 품질 (LLM-as-a-Judge) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Baseline (`gpt-6.2-sol` 단독) | 90 / 90 (0건) | $0.15666 | - | 5.84s | 기준 (10.0) |
-| 3-Tier Router (캐시 미적용) | 90 / 90 (0건) | $0.04138 | **-73.6%** | 6.69s | 8.02 / 10 |
-| 3-Tier Router (Live + 25% 캐시, 136건) | 136 / 136 (0건) | - ($0.21989 절감) | **-75.8%** | - | - |
+```mermaid
+xychart-beta
+    title "Average LLM-as-a-Judge Quality Score (out of 10)"
+    x-axis ["v0.1.7 (Top-4)", "v0.2.0 (Ridge)", "v0.2.1 (RBF)", "v0.3.0 (Final)"]
+    y-axis "Score" 7.0 --> 9.5
+    bar [8.02, 8.40, 8.52, 8.97]
+```
 
-### 2. 티어 및 언어별 세부 성과 (90건: 영어 30 / 표준 한국어 30 / 노이즈 한국어 30)
+### 3.3 실시간 Grafana 관제 대시보드
 
-| 티어 / 언어 | 요청 수 | 비용 절감률 | 평균 품질 점수 (1~10) | 비고 |
-| :--- | :---: | :---: | :---: | :--- |
-| `tier_2` (`gpt-6-luna`) | 55건 (61.1%) | - | **8.71 / 10** | 7점 이상 합격률 92.7%, 노이즈 한국어 8.89/10 |
-| `tier_3` (`gpt-6.2-sol`) | 24건 (26.7%) | - | **9.33 / 10** | 7점 이상 합격률 95.8% |
-| `tier_1` (`qwen2.5:0.5b`) | 11건 (12.2%) | - | 1.73 / 10 | 초소형 CPU 모델 한계로 추후 경량 모델 교체 예정 |
-| 영어 원문 (`en_original`) | 30건 | **-71.7%** | 8.43 / 10 | - |
-| 표준 한국어 (`ko_clean`) | 30건 | **-76.9%** | 7.53 / 10 | - |
-| 노이즈 한국어 (`ko_noisy`) | 30건 | **-71.6%** | 8.10 / 10 | 구어체, 오타, 한영 혼용 쿼리 포함 |
+![Grafana Dashboard](results/grafana_dashboard.jpg)
 
-## Project Structure
+---
+
+## 4. 프로젝트 구조
 
 ```text
 hetero-llm-router/
-├── main.py                # FastAPI 라우터 게이트웨이, RouteLLM 수식 및 /metrics 엔드포인트
-├── config.yaml            # 3단 모델 풀 및 라우팅 하이퍼파라미터 설정
-├── docker-compose.yml     # Prometheus + Grafana 관제 스택 실행 파일
-├── .env.example           # API 키 환경변수 템플릿
-├── data/                  # routellm/gpt4_dataset 기반 증강 데이터 (Train 360 / Test 90)
-├── scripts/               # build_dataset.py (데이터 증강), benchmark.py (비교 및 품질 평가)
-├── results/               # 벤치마크 CSV, 언어별 Q&A JSON 로그 및 대시보드 이미지
-└── monitoring/            # Prometheus 설정 및 Grafana 자동 프로비저닝 대시보드 JSON
+├── main.py                        # FastAPI 라우터 엔진 (RBF Kernel Ridge, Dynamic N-Tier, Smart Fallback)
+├── config.yaml                    # 모델 풀 및 라우팅 하이퍼파라미터 설정
+├── docker-compose.yml             # Prometheus + Grafana 관제 스택
+├── pyproject.toml                 # uv 의존성 및 버전 관리
+├── .env.example                   # API 키 환경변수 템플릿 (.env는 Git 제외)
+├── data/
+│   ├── d_pref_train.json          # 학습용 다국어 선호도 + 로컬 캘리브레이션 데이터셋
+│   └── d_pref_test.json           # 평가용 90문항 테스트셋 (그룹 분할로 누수 차단)
+├── scripts/
+│   ├── build_dataset.py           # routellm/gpt4_dataset 증강 및 --keep-test 구축기
+│   ├── calibrate_local_tier.py    # 타깃 로컬 모델(Ollama) 실측 자가 캘리브레이션
+│   └── benchmark.py               # Baseline vs Router 비교 및 LLM-as-a-Judge 평가기
+├── monitoring/                    # Prometheus 설정 및 Grafana 대시보드 템플릿
+├── results/                       # 벤치마크 CSV, 언어별 Q&A JSON, 대시보드 캡처
+└── docs/
+    ├── README.md                  # 영문 상세 아키텍처 및 수식 설명서
+    └── README.ko.md               # 국문 상세 아키텍처 및 수식 설명서
 ```
 
-## Quick Start
+---
 
-### 1. 사전 요구사항
-- Python 3.11+ 및 `uv`
-- Redis (`redis-server`)
-- Ollama (로컬 Tier 1 사용 시: `ollama pull qwen2.5:0.5b`)
-- Docker & Docker Compose (Grafana 대시보드 사용 시 선택)
+## 5. 빠른 시작 (Quick Start)
 
-### 2. 설치 및 환경 설정
+### 5.1 사전 요구사항
+* Python 3.11+ 및 `uv`
+* Redis 서버 (`127.0.0.1:6379`)
+* Ollama (로컬 `tier_1` 모델, 예: `ollama pull qwen2.5:0.5b`)
+* OpenAI API 키 (또는 OpenAI 호환 API)
+* (선택) Docker & Docker Compose (Prometheus + Grafana 관제용)
+
+### 5.2 설치 및 실행
 ```bash
 git clone https://github.com/monolail/hetero-llm-router.git
 cd hetero-llm-router
 
 cp .env.example .env
-# .env 파일에 실제 OPENAI_API_KEY 입력
+# .env 파일에 OPENAI_API_KEY 입력
 
 uv sync
+uv run uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-### 3. 라우터 서버 실행
+* 웹 테스트 및 실시간 피드백 UI: `http://localhost:8000/ui`
+* Swagger API 문서: `http://localhost:8000/docs`
+* Prometheus 메트릭: `http://localhost:8000/metrics`
+
+### 5.3 모니터링 대시보드 실행 (선택)
 ```bash
-uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+docker compose up -d
+# Grafana: http://localhost:3000 (기본 계정 admin / admin)
+# Prometheus: http://localhost:9090
 ```
-- 테스트 및 피드백 배너 UI: `http://localhost:8000/ui`
-- API 문서 (Swagger): `http://localhost:8000/docs`
-- Prometheus 메트릭: `http://localhost:8000/metrics`
 
-### 4. 기존 서비스에서 사용하기 (OpenAI SDK 호환)
-기존 코드에서 `base_url`만 라우터 주소로 변경하고 `model="auto"`로 호출합니다.
+### 5.4 데이터 구축, 로컬 캘리브레이션 및 벤치마크
+```bash
+# 1. 다국어 증강 데이터셋 구축 (기존 테스트셋 유지 시 --keep-test)
+uv run python scripts/build_dataset.py --keep-test
+
+# 2. 타깃 로컬 모델 실측 자가 캘리브레이션 (선택)
+uv run python scripts/calibrate_local_tier.py
+
+# 3. 서버 재시작 없이 설정 및 분류기 즉시 재학습
+curl -X POST http://127.0.0.1:8000/v1/models/refresh
+
+# 4. Baseline vs Router 비교 벤치마크 + 자동 품질 평가
+uv run python scripts/benchmark.py --mode compare --concurrency 5 --judge
+```
+
+### 5.5 기존 앱에 연동 (OpenAI 호환 API)
+기존 OpenAI 클라이언트 코드에서 `base_url`만 라우터 주소로 변경하고 `model="auto"`를 전달하면 즉시 동작합니다.
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8000/v1",
-    api_key="not-required"
+    base_url="http://127.0.0.1:8000/v1",
+    api_key="router-local",
 )
 
-response = client.chat.completions.create(
+res = client.chat.completions.create(
     model="auto",
-    messages=[{"role": "user", "content": "클라우드 컴퓨팅과 온프레미스의 차이를 설명해줘"}]
+    messages=[{"role": "user", "content": "클라우드와 온프레미스 서버의 차이를 설명해줘"}],
 )
-print(response.choices[0].message.content)
+print(res.choices[0].message.content)
 ```
 
-### 5. 관제 대시보드 및 벤치마크 실행
-```bash
-# Prometheus(:9090) 및 Grafana(:3000, admin/admin) 실행
-docker compose up -d
+---
 
-# 90건 비교 벤치마크 + 언어별 Q&A 로그 저장 + LLM-as-a-Judge 품질 채점
-uv run python scripts/benchmark.py --mode compare --concurrency 5 --judge
-```
-
-## Current Limitations & Roadmap (v0.6)
-- **Tier 1 경량 모델 고도화:** 1차 벤치마크에서 확인된 로컬 `0.5B` 모델의 품질(1.73/10) 및 지연 시간(12.38s) 병목 해소를 위해 초경량 클라우드 모델 또는 상위 로컬 모델 교체 및 단문 전용 필터링 적용
-- **추론 토큰 버퍼 최적화:** `tier_2` 최소 추론 토큰 상한을 `1024 -> 2048`로 상향하여 재시도 오버헤드 제거
-- **라우팅 분류기 정교화:** 단순 Top-K 임베딩 유사도에서 학습 기반 경량 분류기(Ridge / Logistic Regression)로 확장하여 다국어 라우팅 일관성 개선
-- **스트리밍(`stream: true`) 지원 및 Docker/PyPI 배포 패키징**
-
-## References
-- Ong et al., *RouteLLM: Learning to Route LLMs with Preference Data*, ICLR 2025 (arXiv:2406.18665)
+## 6. 참고 문헌
+* Ong et al., *RouteLLM: Learning to Route LLMs with Preference Data*, ICLR 2025 (`arXiv:2406.18665`)
