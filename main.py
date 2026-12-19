@@ -7,13 +7,13 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import List, Literal, Optional
+from typing import AsyncIterator, List, Literal, Optional
 
 import httpx
 import redis.asyncio as redis
 import yaml
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
@@ -43,6 +43,9 @@ redis_client = redis.from_url(CONFIG["router"]["redis_url"], decode_responses=Tr
 AUTO_TIERS: List[dict] = []
 EMBED_DIM = 256
 
+# =====================================================================
+# 0. Prometheus 실시간 관제 메트릭 정의 (/metrics 엔드포인트용)
+# =====================================================================
 METRIC_REQUESTS = Counter(
     "router_requests_total",
     "Total LLM requests routed by tier, model, provider, and cache status",
@@ -123,7 +126,9 @@ INITIAL_PREFERENCE_SEED = [
 ]
 
 
-# 임베딩 벡터 추출 (OpenAI text-embedding-3-small 우선 + 로컬 백업)
+# =====================================================================
+# 1. 임베딩 벡터 추출 (OpenAI text-embedding-3-small 우선 + 로컬 백업)
+# =====================================================================
 def local_fallback_embedding(text: str) -> List[float]:
     cleaned = re.sub(r"\s+", " ", text.strip().lower())
     vec = [0.0] * EMBED_DIM
@@ -187,6 +192,10 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
     n2 = math.sqrt(sum(b * b for b in v2)) or 1.0
     return dot / (n1 * n2)
 
+
+# =====================================================================
+# 2. 학습형 Ridge 회귀 난이도·토큰 분류기 (Closed-Form L2) + SW Ranking 폴백
+# =====================================================================
 def _l2_normalize(vec: List[float]) -> List[float]:
     norm = math.sqrt(sum(v * v for v in vec))
     if norm <= 1e-12:
@@ -439,6 +448,7 @@ class RouteLLMRidgeModel:
         start_t = time.perf_counter()
         q_norm = _l2_normalize(q_vec)
 
+        # 유사도 벡터 1회 계산으로 RBF 커널 추론 + 최근접 D_pref 조회를 동시에 처리
         best_sim = -1.0
         nearest_sample = None
         sims_vec = None
@@ -480,6 +490,7 @@ class RouteLLMRidgeModel:
 
         model_tokens = max(1.0, math.expm1(max(0.0, min(model_log_tok, 10.0))))
 
+        # 직전 피드백(/v1/feedback) 등으로 거의 동일한 질문(sim >= 0.90)이 존재하면 즉시 우선 반영
         scoring_method = base_method
         p_win_strong = model_p
         pred_tokens_float = model_tokens
@@ -631,6 +642,10 @@ def routellm_matrix_factorization_win_prob(model_capability: float, sw_p_win_s: 
     margin = (model_capability - sw_p_win_s) * 6.0
     return round(1.0 / (1.0 + math.exp(-margin)), 4)
 
+
+# =====================================================================
+# 3. 완전 동적 N-Tier 모델 풀 자동 검증 및 체급 비례 담당 구역 계산
+# =====================================================================
 def compute_physical_capability_ceiling(params_b: float) -> float:
     """
     모델의 실제 파라미터 규모(params_b)에 기반한 물리적 난이도 상한선(0.0 ~ 1.0) 산출
@@ -718,6 +733,7 @@ async def discover_and_build_tiers():
                     tier_max = 1.00
                 else:
                     phys_cap = compute_physical_capability_ceiling(item["parameter_size_b"])
+                    # 남은 상위 티어들을 위해 최소 여유 구간을 남기면서 물리적 체급 상한 적용
                     remaining = total_n - 1 - idx
                     max_allowed = round(1.00 - 0.10 * remaining, 2)
                     tier_max = round(min(max(phys_cap, tier_min + 0.05), max_allowed), 2)
@@ -777,6 +793,8 @@ async def select_optimal_model_routellm_latency(
             zone_match_bonus = 0.0
             utility_score = round(-100.0 + p_win_m - (lambda_lat * est_latency_sec), 4)
         else:
+            # [v0.3.0 Soft Zone Margin] 최상위 외 티어는 상한선 직전(soft_margin) 구간에서 보너스를 선형 감쇠
+            # -> 경계선 아슬아슬한 고난도 질문이나 대기열 누적 시 상위 티어로 자연스럽게 승격/분산
             if tier_min <= p_win_s <= tier_max:
                 eff_margin = min(soft_margin, (tier_max - tier_min) * 0.15)
                 if (not t.get("is_strongest", False)) and eff_margin > 0.0 and (tier_max - p_win_s) < eff_margin:
@@ -837,6 +855,8 @@ async def invoke_model_backend(
 
             is_reasoning_model = model_name.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
 
+            # [동적 N-Tier 추론 강도 & 추론 버퍼 제어]
+            # 최상위 티어(is_strongest)가 아닌 경량/중간 추론 모델은 low + 최소 2048 버퍼(1024 고갈 재시도 제거!)
             if is_reasoning_model:
                 if not is_strongest and p_win_s <= tier_max_zone:
                     effort = "low"
@@ -862,6 +882,7 @@ async def invoke_model_backend(
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
                 )
+                # 일부 모델이 reasoning_effort 파라미터를 미지원(400)할 경우 제거 후 즉시 재시도
                 if resp.status_code == 400 and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort", None)
                     resp = await client.post(
@@ -879,6 +900,8 @@ async def invoke_model_backend(
             usage = data.get("usage", {})
             reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
 
+            # [안전장치: Reasoning Token Starvation 자동 복구]
+            # 내부 사고 토큰이 상한을 다 써버려서 빈 답변("")이 왔다면 상한을 2배로 늘려 1회 자동 재시도!
             if not content and finish_reason == "length":
                 retry_cap = max(effective_cap * 2, 4096)
                 print(
@@ -946,6 +969,7 @@ async def invoke_with_smart_fallback(
     orig_model = chosen_tier["model"]
     last_exc: Optional[Exception] = None
 
+    # 1차 시도
     try:
         content, p_tok, c_tok, r_tok, effort = await invoke_model_backend(
             chosen_tier, messages, max_tokens, p_win_s=p_win_s
@@ -969,6 +993,7 @@ async def invoke_with_smart_fallback(
         else:
             print(f"[WARN] {orig_tid}({orig_model}) 호출 실패 -> 스마트 폴백 체인 진입: {e}")
 
+    # 2단계: 품질 보존형 동적 N-Tier 폴백 체인 (상위 티어 우선 -> 최후에 하위/로컬)
     fallback_chain = build_smart_fallback_chain(chosen_tier, AUTO_TIERS)
     orig_idx = chosen_tier.get("tier_index", 0)
     for cand_tier in fallback_chain:
@@ -997,6 +1022,228 @@ async def invoke_with_smart_fallback(
     raise RuntimeError(f"모든 모델 티어 호출 및 스마트 폴백 실패: {last_exc}")
 
 
+async def stream_model_backend(
+    tier_info: dict,
+    messages: List[dict],
+    max_tokens: int,
+    p_win_s: float = 0.5,
+) -> AsyncIterator[dict]:
+    """
+    OpenAI 호환 실시간 SSE 스트리밍 백엔드 제너레이터 (OpenAI API & 로컬 Ollama 모두 지원).
+    이벤트 형식:
+      - {"type": "token", "content": "<str>"}
+      - {"type": "done", "prompt_tokens": int, "completion_tokens": int, "reasoning_tokens": int, "effort": str}
+    """
+    provider = tier_info["provider"]
+    base_url = tier_info["base_url"]
+    model_name = tier_info["model"]
+    is_strongest = bool(tier_info.get("is_strongest", False))
+    tier_max_zone = float(tier_info.get("tier_max_p_win", 1.0))
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)) as client:
+        if provider == "openai":
+            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            if not api_key or api_key.startswith("sk-여기에"):
+                raise RuntimeError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
+
+            is_reasoning_model = model_name.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+            if is_reasoning_model:
+                if not is_strongest and p_win_s <= tier_max_zone:
+                    effort = "low"
+                    effective_cap = max(max_tokens * 3, 2048)
+                else:
+                    effort = "medium"
+                    effective_cap = max(max_tokens * 3, 2500)
+            else:
+                effort = "none"
+                effective_cap = max_tokens
+
+            payload = {
+                "model": model_name,
+                "messages": messages,
+                "max_completion_tokens": effective_cap,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if is_reasoning_model and effort != "none":
+                payload["reasoning_effort"] = effort
+
+            headers = {"Authorization": f"Bearer {api_key}"}
+
+            # 일부 모델이 reasoning_effort 또는 stream_options 미지원(400) 시 자동 제거 재시도
+            for _ in range(3):
+                async with client.stream(
+                    "POST",
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as resp:
+                    if resp.status_code == 400:
+                        if "reasoning_effort" in payload:
+                            payload.pop("reasoning_effort", None)
+                            effort = "none"
+                            continue
+                        if "stream_options" in payload:
+                            payload.pop("stream_options", None)
+                            continue
+                    resp.raise_for_status()
+
+                    prompt_tokens = 0
+                    completion_tokens = 0
+                    reasoning_tokens = 0
+                    emitted_chars = 0
+
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            raw = line[5:].strip()
+                            if not raw or raw == "[DONE]":
+                                continue
+                            try:
+                                chunk = json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
+
+                            usage = chunk.get("usage")
+                            if usage:
+                                prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens) or prompt_tokens)
+                                completion_tokens = int(
+                                    usage.get("completion_tokens", completion_tokens) or completion_tokens
+                                )
+                                details = usage.get("completion_tokens_details") or {}
+                                reasoning_tokens = int(details.get("reasoning_tokens", reasoning_tokens) or reasoning_tokens)
+
+                            choices = chunk.get("choices") or []
+                            if choices:
+                                delta = choices[0].get("delta") or {}
+                                token_text = delta.get("content")
+                                if token_text:
+                                    emitted_chars += len(token_text)
+                                    yield {"type": "token", "content": token_text}
+
+                    if completion_tokens == 0 and emitted_chars > 0:
+                        completion_tokens = max(1, emitted_chars // 3)
+                    if prompt_tokens == 0:
+                        prompt_tokens = max(1, sum(len(m.get("content", "")) for m in messages) // 3)
+
+                    yield {
+                        "type": "done",
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "reasoning_tokens": reasoning_tokens,
+                        "effort": effort,
+                    }
+                    return
+        else:
+            ollama_payload = {
+                "model": model_name,
+                "messages": messages,
+                "stream": True,
+                "options": {"num_predict": max_tokens},
+            }
+            async with client.stream("POST", f"{base_url}/api/chat", json=ollama_payload) as resp:
+                resp.raise_for_status()
+                prompt_tokens = 0
+                completion_tokens = 0
+                emitted_chars = 0
+
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    token_text = (chunk.get("message") or {}).get("content")
+                    if token_text:
+                        emitted_chars += len(token_text)
+                        yield {"type": "token", "content": token_text}
+
+                    if chunk.get("done"):
+                        prompt_tokens = int(chunk.get("prompt_eval_count", 0) or 0)
+                        completion_tokens = int(chunk.get("eval_count", 0) or 0)
+
+                if completion_tokens == 0 and emitted_chars > 0:
+                    completion_tokens = max(1, emitted_chars // 3)
+                yield {
+                    "type": "done",
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "reasoning_tokens": 0,
+                    "effort": "local",
+                }
+
+
+async def stream_with_smart_fallback(
+    chosen_tier: dict,
+    messages: List[dict],
+    max_tokens: int,
+    p_win_s: float = 0.5,
+    retry_delay_sec: float = 0.8,
+) -> AsyncIterator[dict]:
+    """
+    스트리밍 중 첫 토큰 전송 전(Pre-First-Token) 오류 발생 시 스마트 폴백 체인 자동 실행:
+      1) 일시 오류면 동일 티어 1회 짧은 재시도
+      2) 여전히 실패하면 상위 티어 우선 우회 -> 최후에만 로컬 티어 폴백
+    """
+    orig_tid = chosen_tier["tier_id"]
+    orig_model = chosen_tier["model"]
+    orig_idx = chosen_tier.get("tier_index", 0)
+
+    # 시도 목록 구성: [(tier_info, is_retry_of_orig, is_fallback, detail)]
+    attempts = [(chosen_tier, False, False, "none")]
+    emitted_any_token = False
+    last_exc: Optional[Exception] = None
+
+    # 1차 + 일시 오류 재시도 + 스마트 폴백 체인 순회
+    tried_fallback_chain = False
+    idx = 0
+    while idx < len(attempts):
+        cand_tier, is_retry, is_fb, detail = attempts[idx]
+        idx += 1
+        try:
+            announced = False
+            async for ev in stream_model_backend(cand_tier, messages, max_tokens, p_win_s=p_win_s):
+                if not announced:
+                    yield {
+                        "type": "tier_active",
+                        "tier_info": cand_tier,
+                        "fallback_used": is_fb,
+                        "fallback_detail": detail,
+                    }
+                    announced = True
+                if ev["type"] == "token":
+                    emitted_any_token = True
+                yield ev
+            return
+        except Exception as e:
+            last_exc = e
+            if emitted_any_token:
+                # 이미 클라이언트에게 토큰이 일부 전송된 뒤의 중단이면 문장 깨짐 방지를 위해 종료
+                raise
+            if (not is_fb) and (not is_retry) and _is_transient_backend_error(e):
+                print(
+                    f"[WARN][STREAM] {orig_tid}({orig_model}) 일시 오류 감지 -> "
+                    f"{retry_delay_sec}초 후 동일 티어 1회 재시도: {e}"
+                )
+                await asyncio.sleep(retry_delay_sec)
+                attempts.insert(idx, (chosen_tier, True, False, f"retry_ok:{orig_tid}"))
+                continue
+            if not tried_fallback_chain:
+                tried_fallback_chain = True
+                print(f"[WARN][STREAM] {orig_tid}({orig_model}) 스트림 실패 -> 스마트 폴백 체인 진입: {e}")
+                for fb_tier in build_smart_fallback_chain(chosen_tier, AUTO_TIERS):
+                    fb_tid = fb_tier["tier_id"]
+                    direction = "escalated" if fb_tier.get("tier_index", 0) > orig_idx else "downgraded"
+                    attempts.append((fb_tier, False, True, f"{direction}:{orig_tid}->{fb_tid}"))
+            else:
+                print(f"[WARN][STREAM] 폴백 후보 {cand_tier['tier_id']}({cand_tier['model']}) 스트림 실패: {e}")
+
+    raise RuntimeError(f"모든 모델 티어 스트리밍 및 스마트 폴백 실패: {last_exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await discover_and_build_tiers()
@@ -1005,7 +1252,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="HeteroLLM Router v0.3.0 (Dynamic N-Tier RBF Kernel + Smart Fallback Engine)",
+    title="HeteroLLM Router v0.4.0 (Dynamic N-Tier RBF Kernel + SSE Streaming Engine)",
     lifespan=lifespan,
 )
 
@@ -1019,6 +1266,8 @@ class ChatRequest(BaseModel):
     model: Optional[str] = "auto"
     messages: List[Message]
     max_tokens: Optional[int] = Field(default=None)
+    stream: Optional[bool] = Field(default=False)
+    stream_options: Optional[dict] = Field(default=None)
     token_mode: Literal["auto", "concise", "balanced", "detailed"] = Field(default="auto")
     bypass_cache: Optional[bool] = Field(default=False)
 
@@ -1092,12 +1341,14 @@ async def submit_feedback(fb: FeedbackRequest):
 
     METRIC_FEEDBACK.labels(satisfied="true" if fb.satisfied else "false").inc()
 
+    # [동적 N-Tier 피드백 보정] 모델이 2개든 5개든 현재 티어 인덱스를 찾아 동적으로 유지/승격
     if not AUTO_TIERS:
         await discover_and_build_tiers()
     curr_idx = next((i for i, t in enumerate(AUTO_TIERS) if t["tier_id"] == routed_tier), 0)
     curr_tier_obj = AUTO_TIERS[curr_idx]
 
     if fb.satisfied:
+        # 현재 티어 구역의 중앙값으로 라벨 안정화
         new_label_win_s = round((curr_tier_obj["tier_min_p_win"] + curr_tier_obj["tier_max_p_win"]) / 2.0, 2)
         new_ideal_tokens = max(params["min_tokens"], min(int(max(used_tokens, 64) * 1.15), params["max_tokens"]))
         action_msg = (
@@ -1112,6 +1363,7 @@ async def submit_feedback(fb: FeedbackRequest):
             new_label_win_s = prev_p_win_s
             action_msg = f"[싫어요(길이 과다)] 캐시 삭제 + 목표 토큰 감량({prev_target} -> {new_ideal_tokens})"
         else:
+            # 동적 N-Tier 승격: 현재 티어 인덱스 + 1 (최상위 티어면 상한 유지)
             next_idx = min(curr_idx + 1, len(AUTO_TIERS) - 1)
             next_tier_obj = AUTO_TIERS[next_idx]
             new_label_win_s = round((next_tier_obj["tier_min_p_win"] + next_tier_obj["tier_max_p_win"]) / 2.0, 2)
@@ -1141,6 +1393,7 @@ async def submit_feedback(fb: FeedbackRequest):
         await redis_client.rpush("routellm:d_pref_v2", json.dumps(new_record, ensure_ascii=False))
         d_pref.append(new_record)
 
+    # 실시간 피드백 반영 즉시 분류기(RBF Kernel Ridge / Linear Ridge) 재학습
     _fit_ridge_from_config(d_pref)
 
     return {
@@ -1152,6 +1405,33 @@ async def submit_feedback(fb: FeedbackRequest):
         "ridge_retrained_ms": RIDGE_MODEL.fit_time_ms,
         "action_taken": action_msg,
     }
+
+
+def _format_sse_chunk(
+    chunk_id: str,
+    created: int,
+    model_name: str,
+    delta: dict,
+    finish_reason: Optional[str] = None,
+    usage: Optional[dict] = None,
+    router_meta: Optional[dict] = None,
+) -> str:
+    payload = {
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    if router_meta is not None:
+        payload["router_meta"] = router_meta
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 @app.post("/v1/chat/completions")
@@ -1171,6 +1451,7 @@ async def chat_completions(req: ChatRequest):
         data["router_meta"]["cache_hit"] = True
         data["router_meta"]["total_latency_ms"] = round(elapsed_sec * 1000, 2)
 
+        # 캐시 히트 시 Prometheus 메트릭 기록 (실제 비용 $0, 최상위 모델 비용 100% 절감!)
         cached_usage = data.get("usage", {})
         strong_cost_rate = AUTO_TIERS[-1]["cost_per_1m_tokens"] if AUTO_TIERS else 4.50
         saved_usd = estimate_usd_cost(
@@ -1183,12 +1464,50 @@ async def chat_completions(req: ChatRequest):
         METRIC_LATENCY.labels(tier="cache", model="redis_cache").observe(elapsed_sec)
         METRIC_BASELINE_COST_USD.inc(saved_usd)
         METRIC_COST_SAVED_USD.inc(saved_usd)
+
+        if req.stream:
+            data["router_meta"]["streamed"] = True
+            data["router_meta"]["ttft_ms"] = round(elapsed_sec * 1000, 2)
+            cached_text = (data.get("choices", [{}])[0].get("message", {}).get("content") or "")
+            chunk_id = data.get("id", f"chatcmpl-{int(time.time())}")
+            created_ts = int(time.time())
+            cached_model = data.get("model", "redis_cache")
+
+            async def _cached_sse_gen():
+                yield _format_sse_chunk(chunk_id, created_ts, cached_model, {"role": "assistant"})
+                step = 32
+                for i in range(0, len(cached_text), step):
+                    yield _format_sse_chunk(chunk_id, created_ts, cached_model, {"content": cached_text[i:i + step]})
+                yield _format_sse_chunk(
+                    chunk_id,
+                    created_ts,
+                    cached_model,
+                    {},
+                    finish_reason="stop",
+                    usage=cached_usage,
+                    router_meta=data["router_meta"],
+                )
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _cached_sse_gen(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                    "X-Router-Cache": "hit",
+                    "X-Router-Model": cached_model,
+                },
+            )
         return data
 
     METRIC_CACHE_EVENTS.labels(result="miss").inc()
 
+    # [Step 1] 쿼리 임베딩 벡터 추출 (OpenAI text-embedding-3-small + Redis 캐시)
     q_vec = await get_query_embedding(user_prompt)
 
+    # [Step 2] 학습형 Ridge 분류기 (또는 SW Ranking)로 난이도 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
     d_pref = await load_preference_dataset()
     sw_res = predict_query_difficulty_and_tokens(q_vec, d_pref)
     p_win_s = sw_res["p_win_strong"]
@@ -1202,13 +1521,214 @@ async def chat_completions(req: ChatRequest):
         target_tokens = max(params["min_tokens"], min(target_tokens, params["max_tokens"]))
         hard_limit_tokens = min(int(target_tokens * params["safety_buffer_ratio"]), params["max_tokens"])
 
+    # [Step 3] Dynamic N-Tier 모델 풀 중 최적 모델 선정
     chosen_tier, all_evals = await select_optimal_model_routellm_latency(sw_res, target_tokens)
     tier_id = chosen_tier["tier_id"]
 
+    # [Step 4] 할루시네이션을 유발하던 시스템 프롬프트 주입 없이 깔끔하게 원본 메시지 그대로 전달!
     outbound_messages = [m.model_dump() for m in req.messages]
 
     orig_tier_id = chosen_tier["tier_id"]
     orig_model_name = chosen_tier["model"]
+
+    # =========================================================================
+    # [v0.4.0] OpenAI 호환 실시간 SSE 스트리밍 경로 (stream=True)
+    # =========================================================================
+    if req.stream:
+        chunk_id = f"chatcmpl-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        created_ts = int(time.time())
+        request_id = f"req-{uuid.uuid4().hex[:10]}"
+
+        async def _live_sse_generator():
+            active_tier = chosen_tier
+            fallback_used = False
+            fallback_detail = "none"
+            prompt_tokens = 0
+            completion_tokens = 0
+            reasoning_tokens = 0
+            applied_effort = "local"
+            assembled_parts: List[str] = []
+            ttft_ms: Optional[float] = None
+            role_sent = False
+
+            new_q_val = await redis_client.incrbyfloat(f"queue_tokens:{orig_tier_id}", float(target_tokens))
+            METRIC_QUEUE_TOKENS.labels(tier=orig_tier_id, model=orig_model_name).set(max(float(new_q_val), 0.0))
+            infer_start = time.perf_counter()
+
+            try:
+                async for ev in stream_with_smart_fallback(
+                    chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
+                ):
+                    ev_type = ev["type"]
+                    if ev_type == "tier_active":
+                        active_tier = ev["tier_info"]
+                        fallback_used = bool(ev["fallback_used"])
+                        fallback_detail = str(ev["fallback_detail"])
+                        if not role_sent:
+                            yield _format_sse_chunk(chunk_id, created_ts, active_tier["model"], {"role": "assistant"})
+                            role_sent = True
+                    elif ev_type == "token":
+                        tok_text = ev["content"]
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - total_start) * 1000, 2)
+                        assembled_parts.append(tok_text)
+                        yield _format_sse_chunk(chunk_id, created_ts, active_tier["model"], {"content": tok_text})
+                    elif ev_type == "done":
+                        prompt_tokens = int(ev.get("prompt_tokens", 0) or 0)
+                        completion_tokens = int(ev.get("completion_tokens", 0) or 0)
+                        reasoning_tokens = int(ev.get("reasoning_tokens", 0) or 0)
+                        applied_effort = str(ev.get("effort", "local"))
+            except Exception as stream_err:
+                err_payload = {"error": {"message": str(stream_err), "type": "router_stream_error"}}
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+            finally:
+                rem_q = await redis_client.incrbyfloat(f"queue_tokens:{orig_tier_id}", -float(target_tokens))
+                if float(rem_q or 0) < 0:
+                    await redis_client.set(f"queue_tokens:{orig_tier_id}", 0)
+                    rem_q = 0.0
+                METRIC_QUEUE_TOKENS.labels(tier=orig_tier_id, model=orig_model_name).set(max(float(rem_q), 0.0))
+
+            full_content = "".join(assembled_parts).strip()
+            infer_sec = max(time.perf_counter() - infer_start, 0.01)
+            infer_ms = round(infer_sec * 1000, 2)
+            total_elapsed_sec = max(time.perf_counter() - total_start, 0.001)
+
+            actual_tier_id = active_tier["tier_id"]
+            actual_model_name = active_tier["model"]
+            visible_completion_tokens = max(completion_tokens - reasoning_tokens, 0)
+
+            if completion_tokens > 5 and not fallback_used:
+                instant_tps = completion_tokens / infer_sec
+                old_tps = float(await redis_client.get(f"node_tps:{actual_tier_id}") or active_tier["initial_tps"])
+                updated_tps = round(0.7 * old_tps + 0.3 * instant_tps, 2)
+                await redis_client.set(f"node_tps:{actual_tier_id}", updated_tps)
+            else:
+                updated_tps = float(await redis_client.get(f"node_tps:{actual_tier_id}") or active_tier["initial_tps"])
+
+            strong_cost_rate = AUTO_TIERS[-1]["cost_per_1m_tokens"] if AUTO_TIERS else 4.50
+            actual_cost_usd = estimate_usd_cost(active_tier["cost_per_1m_tokens"], prompt_tokens, completion_tokens)
+            baseline_cost_usd = estimate_usd_cost(strong_cost_rate, prompt_tokens, completion_tokens)
+            saved_cost_usd = max(baseline_cost_usd - actual_cost_usd, 0.0)
+
+            METRIC_REQUESTS.labels(
+                tier=actual_tier_id,
+                model=actual_model_name,
+                provider=active_tier["provider"],
+                cache_hit="false",
+            ).inc()
+            METRIC_LATENCY.labels(tier=actual_tier_id, model=actual_model_name).observe(total_elapsed_sec)
+            METRIC_TOKENS.labels(tier=actual_tier_id, model=actual_model_name, token_type="prompt").inc(prompt_tokens)
+            METRIC_TOKENS.labels(
+                tier=actual_tier_id, model=actual_model_name, token_type="visible_completion"
+            ).inc(visible_completion_tokens)
+            METRIC_TOKENS.labels(tier=actual_tier_id, model=actual_model_name, token_type="reasoning").inc(reasoning_tokens)
+            METRIC_COST_USD.labels(tier=actual_tier_id, model=actual_model_name).inc(actual_cost_usd)
+            METRIC_BASELINE_COST_USD.inc(baseline_cost_usd)
+            METRIC_COST_SAVED_USD.inc(saved_cost_usd)
+            METRIC_NODE_TPS.labels(tier=actual_tier_id, model=actual_model_name).set(updated_tps)
+
+            usage_obj = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+            router_meta_obj = {
+                "request_id": request_id,
+                "cache_hit": False,
+                "streamed": True,
+                "ttft_ms": ttft_ms if ttft_ms is not None else round(total_elapsed_sec * 1000, 2),
+                "scoring_method": sw_res.get("scoring_method", "rbf_kernel_ridge"),
+                "routellm_p_win_strong": p_win_s,
+                "nearest_d_pref_similarity": sw_res["max_similarity"],
+                "nearest_d_pref_query": sw_res["nearest_reference_query"],
+                "routing_calc_overhead_ms": sw_res["calc_overhead_ms"],
+                "routed_tier": active_tier["tier_id"],
+                "routed_provider": active_tier["provider"],
+                "routed_node_name": active_tier["node_name"],
+                "routed_model": active_tier["model"],
+                "node_measured_tps": updated_tps,
+                "quantified_target_tokens": target_tokens,
+                "applied_hard_limit_tokens": hard_limit_tokens,
+                "actual_completion_tokens": completion_tokens,
+                "actual_visible_tokens": visible_completion_tokens,
+                "actual_reasoning_tokens": reasoning_tokens,
+                "applied_reasoning_effort": applied_effort,
+                "estimated_cost_usd": round(actual_cost_usd, 6),
+                "baseline_strong_cost_usd": round(baseline_cost_usd, 6),
+                "cost_saved_usd": round(saved_cost_usd, 6),
+                "fallback_triggered": fallback_used,
+                "fallback_detail": fallback_detail,
+                "candidate_evaluations": [
+                    {
+                        "tier_id": ev["tier_id"],
+                        "provider": ev["provider"],
+                        "model": ev["model"],
+                        "tier_zone": ev["tier_zone"],
+                        "zone_bonus": ev["zone_bonus"],
+                        "qualified": ev["qualified"],
+                        "p_win_m": ev["p_win_m"],
+                        "est_latency_sec": ev["est_latency_sec"],
+                        "utility_score": ev["utility_score"],
+                    }
+                    for ev in all_evals
+                ],
+                "inference_latency_ms": infer_ms,
+                "total_latency_ms": round(total_elapsed_sec * 1000, 2),
+            }
+
+            if full_content:
+                cached_obj = {
+                    "id": chunk_id,
+                    "object": "chat.completion",
+                    "model": actual_model_name,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": full_content},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": usage_obj,
+                    "router_meta": router_meta_obj,
+                }
+                await redis_client.setex(
+                    cache_key, CONFIG["router"]["cache_ttl_seconds"], json.dumps(cached_obj, ensure_ascii=False)
+                )
+
+            req_log = {
+                "prompt": user_prompt,
+                "q_vec": q_vec,
+                "completion_tokens": completion_tokens,
+                "target_tokens": target_tokens,
+                "routed_tier": actual_tier_id,
+                "p_win_strong": p_win_s,
+                "cache_key": cache_key,
+            }
+            await redis_client.setex(f"req_log:{request_id}", 86400, json.dumps(req_log, ensure_ascii=False))
+
+            yield _format_sse_chunk(
+                chunk_id,
+                created_ts,
+                actual_model_name,
+                {},
+                finish_reason="stop",
+                usage=usage_obj,
+                router_meta=router_meta_obj,
+            )
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _live_sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-Router-Tier": orig_tier_id,
+                "X-Router-Model": orig_model_name,
+                "X-Router-P-Win": str(p_win_s),
+            },
+        )
     new_q_val = await redis_client.incrbyfloat(f"queue_tokens:{orig_tier_id}", float(target_tokens))
     METRIC_QUEUE_TOKENS.labels(tier=orig_tier_id, model=orig_model_name).set(max(float(new_q_val), 0.0))
     fallback_used = False
@@ -1246,6 +1766,7 @@ async def chat_completions(req: ChatRequest):
     else:
         updated_tps = float(await redis_client.get(f"node_tps:{tier_id}") or chosen_tier["initial_tps"])
 
+    # [Prometheus 실시간 메트릭 업데이트]
     total_elapsed_sec = max(time.perf_counter() - total_start, 0.001)
     actual_tier_id = chosen_tier["tier_id"]
     actual_model_name = chosen_tier["model"]
@@ -1347,7 +1868,7 @@ async def chat_completions(req: ChatRequest):
 
 @app.get("/ui", response_class=HTMLResponse)
 async def feedback_banner_demo_ui():
-    return """
+    return r"""
 <!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -1370,10 +1891,14 @@ async def feedback_banner_demo_ui():
   </style>
 </head>
 <body>
-  <h2>HeteroLLM Dynamic N-Tier Router Engine (v0.3.0)</h2>
+  <h2>HeteroLLM Dynamic N-Tier Router Engine (v0.4.0)</h2>
   <div class="card">
     <textarea id="prompt" placeholder="질문을 입력하세요">클라우드 컴퓨팅과 온프레미스 서버의 차이점을 설명해줘</textarea>
-    <button class="btn-primary" onclick="sendChat()">질문 보내기 (Dynamic N-Tier 자동 라우팅)</button>
+    <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
+      <button class="btn-primary" onclick="sendChat()">질문 보내기 (Dynamic N-Tier 자동 라우팅)</button>
+      <label style="cursor:pointer; font-size:14px;"><input type="checkbox" id="streamToggle" checked /> 실시간 스트리밍 (SSE)</label>
+      <label style="cursor:pointer; font-size:14px;"><input type="checkbox" id="bypassCacheToggle" /> 캐시 무시 (실호출 테스트)</label>
+    </div>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
@@ -1393,43 +1918,112 @@ async def feedback_banner_demo_ui():
 
   <script>
     let currentReqId = "";
+
+    function renderRouterMeta(m) {
+      if (!m) return;
+      currentReqId = m.request_id || "";
+      const ttftTag = m.ttft_ms !== undefined ? `<span class="meta-tag">첫 토큰(TTFT): <b>${m.ttft_ms}ms</b></span>` : "";
+      const cacheTag = m.cache_hit ? `<span class="meta-tag" style="background:#065f46;"><b>Redis 캐시 히트</b></span>` : "";
+      document.getElementById("metaBadges").innerHTML = `
+        ${cacheTag}
+        <span class="meta-tag">분류기: <b>${m.scoring_method || 'rbf_kernel_ridge'}</b></span>
+        <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b></span>
+        <span class="meta-tag">선택 티어: <b>${m.routed_tier} [${m.routed_provider}] ${m.routed_model}</b></span>
+        ${ttftTag}
+        <span class="meta-tag">추론 강도(Effort): <b>${m.applied_reasoning_effort}</b> (내부사고 ${m.actual_reasoning_tokens} tok)</span>
+        <span class="meta-tag">실측 속도(TPS): <b>${m.node_measured_tps} tok/s</b></span>
+        <span class="meta-tag">목표 토큰: <b>${m.quantified_target_tokens}</b> (실제 ${m.actual_completion_tokens})</span>
+        <span class="meta-tag">가장 유사한 D_pref: <b>${m.nearest_d_pref_similarity}</b></span>
+      `;
+      if (m.candidate_evaluations) {
+        let rows = m.candidate_evaluations.map(ev =>
+          `<tr><td>${ev.tier_id}</td><td>${ev.provider}</td><td>${ev.model}</td><td>${ev.tier_zone}</td><td>${ev.qualified ? '통과' : '자격미달(제외)'}</td><td>${ev.p_win_m}</td><td>${ev.est_latency_sec}초</td><td><b>${ev.utility_score}</b></td></tr>`
+        ).join("");
+        document.getElementById("evalTable").innerHTML = `
+          <table>
+            <thead><tr><th>티어</th><th>제공자</th><th>모델명</th><th>담당 구역(Zone)</th><th>자격 심사</th><th>품질 승률</th><th>예상 시간</th><th>최종 점수 U(m,q)</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        `;
+      }
+    }
+
     async function sendChat() {
       const prompt = document.getElementById("prompt").value;
+      const useStream = document.getElementById("streamToggle").checked;
+      const bypassCache = document.getElementById("bypassCacheToggle").checked;
+
       document.getElementById("resultCard").style.display = "block";
-      document.getElementById("answerText").innerText = "Dynamic N-Tier RouteLLM 수식 계산 및 추론 중...";
+      document.getElementById("metaBadges").innerHTML = `<span class="meta-tag">라우팅 계산 및 모델 연결 중...</span>`;
+      document.getElementById("evalTable").innerHTML = "";
+      document.getElementById("answerText").innerText = useStream ? "" : "Dynamic N-Tier RBF Kernel 계산 및 추론 중...";
       document.getElementById("feedbackBanner").style.display = "none";
       document.getElementById("feedbackStatus").innerText = "";
 
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model: "auto", messages: [{role: "user", content: prompt}]})
+        body: JSON.stringify({
+          model: "auto",
+          stream: useStream,
+          bypass_cache: bypassCache,
+          messages: [{role: "user", content: prompt}]
+        })
       });
-      const data = await res.json();
-      const m = data.router_meta;
-      currentReqId = m.request_id;
 
-      document.getElementById("metaBadges").innerHTML = `
-        <span class="meta-tag">분류기: <b>${m.scoring_method || 'ridge'}</b></span>
-        <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b></span>
-        <span class="meta-tag">선택 티어: <b>${m.routed_tier} [${m.routed_provider}] ${m.routed_model}</b></span>
-        <span class="meta-tag">추론 강도(Effort): <b>${m.applied_reasoning_effort}</b> (내부사고 ${m.actual_reasoning_tokens} tok)</span>
-        <span class="meta-tag">실측 속도(TPS): <b>${m.node_measured_tps} tok/s</b></span>
-        <span class="meta-tag">목표 토큰: <b>${m.quantified_target_tokens}</b> (실제 ${m.actual_completion_tokens})</span>
-        <span class="meta-tag">가장 유사한 D_pref: <b>${m.nearest_d_pref_similarity}</b></span>
-      `;
+      if (!useStream) {
+        const data = await res.json();
+        renderRouterMeta(data.router_meta);
+        document.getElementById("answerText").innerText = data.choices[0].message.content;
+        document.getElementById("feedbackBanner").style.display = "block";
+        return;
+      }
 
-      let rows = m.candidate_evaluations.map(ev =>
-        `<tr><td>${ev.tier_id}</td><td>${ev.provider}</td><td>${ev.model}</td><td>${ev.tier_zone}</td><td>${ev.qualified ? '통과' : '자격미달(제외)'}</td><td>${ev.p_win_m}</td><td>${ev.est_latency_sec}초</td><td><b>${ev.utility_score}</b></td></tr>`
-      ).join("");
-      document.getElementById("evalTable").innerHTML = `
-        <table>
-          <thead><tr><th>티어</th><th>제공자</th><th>모델명</th><th>담당 구역(Zone)</th><th>자격 심사</th><th>품질 승률</th><th>예상 시간</th><th>최종 점수 U(m,q)</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      `;
+      // SSE 실시간 스트리밍 수신 및 타자기 렌더링
+      const preTier = res.headers.get("X-Router-Tier");
+      const preModel = res.headers.get("X-Router-Model");
+      const prePwin = res.headers.get("X-Router-P-Win");
+      if (preTier) {
+        document.getElementById("metaBadges").innerHTML = `
+          <span class="meta-tag">스트리밍 수신 중...</span>
+          <span class="meta-tag">배정 티어: <b>${preTier} (${preModel})</b></span>
+          <span class="meta-tag">P(win_strong | q): <b>${prePwin}</b></span>
+        `;
+      }
 
-      document.getElementById("answerText").innerText = data.choices[0].message.content;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let answerEl = document.getElementById("answerText");
+
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {stream: true});
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const raw = trimmed.slice(5).trim();
+          if (!raw || raw === "[DONE]") continue;
+          try {
+            const chunk = JSON.parse(raw);
+            if (chunk.error) {
+              answerEl.innerText += `\n[ERROR] ${chunk.error.message}`;
+              continue;
+            }
+            const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+            if (delta && delta.content) {
+              answerEl.innerText += delta.content;
+            }
+            if (chunk.router_meta) {
+              renderRouterMeta(chunk.router_meta);
+            }
+          } catch (e) {}
+        }
+      }
       document.getElementById("feedbackBanner").style.display = "block";
     }
 
